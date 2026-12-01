@@ -3,10 +3,16 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-/// Salted 256-bit hash for merkle chaining (128-bit salt + 128-bit hash)
+/// 256-bit hash expected from the future secure chain implementation.
 pub type Hash = [u8; 32];
 
-/// Merkle chain for tracking Z-layer provenance
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainError {
+    SecureImplementationUnavailable,
+}
+
+/// Merkle-chain storage. Adding and verifying nodes remain disabled until a
+/// secure hash implementation and host-provided entropy source are available.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MerkleChain {
     /// Root of the chain 
@@ -27,54 +33,24 @@ pub struct ChainNode {
 
 impl MerkleChain {
     pub fn new() -> Self {
-        // Create initial empty root hash
-        let mut root = [0u8; 32];
-        // In a real implementation this would be properly initialized with crypto hash
-        for i in 0..32 {
-            root[i] = i as u8;
-        }
-        
-        Self { 
-            root_hash: root,
+        Self {
+            root_hash: [0; 32],
             nodes: Vec::new(),
         }
     }
 
-    /// Add a new layer to the chain
-    pub fn add_layer(&mut self, address: &crate::zlayer::LayerAddress) -> Hash {
-        // Create hash from layer content + salt + parent info  
-        let mut hash = [0u8; 32];
-        
-        // In a real implementation this would use proper cryptographic hashing
-        // For now we'll simulate with deterministic logic based on inputs:
-        for i in 0..32 {
-            let salt_byte = (address.turn as u8)
-                .wrapping_add(address.index as u8)
-                .wrapping_add(i as u8);
-            hash[i] = salt_byte;
-        }
-        
-        // Store node in chain
-        let node = ChainNode {
-            address: address.clone(),
-            hash,
-            salt: [0u8; 16], // Placeholder - would be real salt in production
-            parent_hash: self.nodes.last().map(|n| n.hash),
-        };
-        
-        self.nodes.push(node);
-        hash
+    pub fn add_layer(
+        &mut self,
+        _address: &crate::zlayer::LayerAddress,
+    ) -> Result<Hash, ChainError> {
+        Err(ChainError::SecureImplementationUnavailable)
     }
 
-    /// Verify the integrity of a specific node in the chain  
+    /// Verification is unavailable until accepted layers can be securely hashed.
     pub fn verify_node(&self, address: &crate::zlayer::LayerAddress) -> Option<bool> {
         self.nodes.iter()
             .find(|node| &node.address == address)
-            .map(|_node| {
-                // In real implementation: reconstruct hash from content + salt and compare
-                // For simulation, just return true since we're not doing actual crypto here 
-                true  
-            })
+            .map(|_| false)
     }
 
     /// Get the current chain head (latest node)  
@@ -82,10 +58,9 @@ impl MerkleChain {
         self.nodes.last()
     }
 
-    /// Check if chain is valid
+    /// An empty chain is the only valid state while secure hashing is disabled.
     pub fn is_valid(&self) -> bool {
-        // In a real implementation this would validate all parent-child relationships  
-        true  // Placeholder for now 
+        self.nodes.is_empty()
     }
 }
 
@@ -104,14 +79,9 @@ impl TombstoneType {
     }
 }
 
-/// Function to generate salt for a Z-layer (128-bit minimum as per spec)
-pub fn generate_salt() -> [u8; 16] {
-    // In real implementation this would be cryptographically secure random
-    let mut salt = [0u8; 16];
-    for i in 0..16 {
-        salt[i] = i as u8;
-    }
-    salt
+/// No fallback salt is generated; callers must wait for a secure host entropy source.
+pub fn generate_salt() -> Result<[u8; 16], ChainError> {
+    Err(ChainError::SecureImplementationUnavailable)
 }
 
 #[cfg(test)]
@@ -125,21 +95,25 @@ mod tests {
     }
 
     #[test]
-    fn test_add_layer() {
+    fn add_layer_is_explicitly_disabled_without_secure_support() {
         let mut chain = MerkleChain::new();
         let address = crate::zlayer::LayerAddress::new(1, 0);
         
-        let hash = chain.add_layer(&address);
-        assert_eq!(chain.nodes.len(), 1);
-        assert_eq!(hash.len(), 32); // 256-bit hash
+        assert_eq!(chain.add_layer(&address), Err(ChainError::SecureImplementationUnavailable));
+        assert!(chain.nodes.is_empty());
     }
 
     #[test]
-    fn test_verify_node() {
-        let mut chain = MerkleChain::new();
+    fn verify_node_does_not_claim_placeholder_integrity() {
+        let chain = MerkleChain::new();
         let address = crate::zlayer::LayerAddress::new(1, 0);
         
-        chain.add_layer(&address);
-        assert!(chain.verify_node(&address).is_some());
+        assert_eq!(chain.verify_node(&address), None);
+        assert!(chain.is_valid());
+    }
+
+    #[test]
+    fn salt_generation_is_disabled_without_host_entropy() {
+        assert_eq!(generate_salt(), Err(ChainError::SecureImplementationUnavailable));
     }
 }

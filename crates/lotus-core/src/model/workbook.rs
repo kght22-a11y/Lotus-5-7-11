@@ -1,7 +1,15 @@
 //! Workbook container and spatial extent calculator.
 
 #[cfg(not(feature = "std"))]
-use alloc::{collections::BTreeMap, format, string::String, string::ToString, vec, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::BTreeMap,
+    format,
+    string::String,
+    string::ToString,
+    vec,
+    vec::Vec,
+};
 #[cfg(feature = "std")]
 use std::collections::BTreeMap;
 
@@ -11,9 +19,10 @@ use super::{
     sheet::Sheet,
     toc::{TableOfContents, TocEntry},
 };
-use crate::zlayer::{Manifest, MerkleChain};
+use crate::zlayer::{LayerAddress, LayerStatus, Manifest, MerkleChain, TurnOwner, WorkbookSettings, ZLayer};
 use crate::{
     calc::ast::Expr,
+    calc::CalcEngine,
     doc::{
         BrokenDocCellRef, BrokenDocRef, BrokenSectionRef, DanglingFormulaRef,
         Document, DocumentRefStatus, OrphanReport,
@@ -54,6 +63,22 @@ impl CursorTarget {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct WorkbookCheckpoint {
+    /// Number of accepted workbook-wide layers represented by this snapshot.
+    pub active_z: u32,
+    /// Fully composed sheets at `active_z`; source history remains intact.
+    pub sheets: Vec<Sheet>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LockedInSnapshot {
+    /// Active Z position immediately before this segment became a base.
+    pub locked_at_z: u32,
+    /// The prior base and its active layers, retained for browsing.
+    pub workbook: Box<Workbook>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Workbook {
     pub id: String,
     pub title: String,
@@ -62,9 +87,21 @@ pub struct Workbook {
     pub documents: Vec<Document>,
     /// Historical cell overlays, keyed by worksheet ID. The base sheets are Z=0.
     pub history: BTreeMap<String, HistoryEngine>,
-    /// Manifest tracking z-layer status and provenance
+    /// Derived snapshots. They are stored for explicit checkpoints but are not
+    /// used as a load shortcut until their integrity can be validated.
+    pub checkpoints: Vec<WorkbookCheckpoint>,
+    /// Prior active segments retained after lock-in; not part of current composition.
+    pub locked_in_snapshots: Vec<LockedInSnapshot>,
+    /// Ordered layer dispositions and the active composition sequence.
     pub manifest: Manifest,
-    /// Merkle chain for z-layer integrity tracking
+    /// Pending updates, kept separate from active worksheet state.
+    pub pending_layers: Vec<ZLayer>,
+    /// Rejected updates retained as ordered, non-referenceable notes.
+    pub kept_notes: Vec<ZLayer>,
+    /// Turn ownership and review preferences, outside the base sheets.
+    pub settings: WorkbookSettings,
+    /// Reserved for secure accepted-layer provenance. No hashes are generated until
+    /// a secure implementation and entropy provider are available.
     pub merkle_chain: MerkleChain,
     /// Optional AI cursor focus target parsed from `<cursor />` or final-line `sheet:X,Y,Z`.
     pub ai_cursor: Option<CursorTarget>,
@@ -79,7 +116,12 @@ impl Workbook {
             sheets: Vec::new(),
             documents: Vec::new(),
             history: BTreeMap::new(),
+            checkpoints: Vec::new(),
+            locked_in_snapshots: Vec::new(),
             manifest: Manifest::new(),
+            pending_layers: Vec::new(),
+            kept_notes: Vec::new(),
+            settings: WorkbookSettings::default(),
             merkle_chain: MerkleChain::new(),
             ai_cursor: None,
         }
@@ -341,27 +383,348 @@ impl Workbook {
         self.history.get(id)
     }
 
-    /// Compose a worksheet at Z=0 (the base) or at a stored historical layer.
+    /// Compose a worksheet at Z=0 (the base) or at a workbook-wide active Z position.
     pub fn sheet_at_z(&self, id: &str, z: u32) -> Option<Sheet> {
         let base = self.get_sheet(id)?;
-        match self.history.get(id) {
-            Some(history) if z <= history.max_z => Some(history.composite_at_z(base, z)),
-            None if z == 0 => Some(base.clone()),
-            _ => None,
+        if z as usize > self.manifest.active_sequence.len() {
+            return None;
         }
+        let local_z = self
+            .manifest
+            .active_sequence
+            .iter()
+            .take(z as usize)
+            .filter(|layer| layer.sheet_id == id)
+            .map(|layer| layer.local_z)
+            .last()
+            .unwrap_or(0);
+        let mut composed = match self.history.get(id) {
+            Some(history) => history.composite_at_z(base, local_z),
+            None => base.clone(),
+        };
+        composed.name = base.name.clone();
+        composed.col_widths = base.col_widths.clone();
+        composed.row_heights = base.row_heights.clone();
+        composed.default_col_width = base.default_col_width;
+        composed.default_row_height = base.default_row_height;
+        Some(composed)
     }
 
-    /// Record changes as a new historical layer without modifying the base sheet.
+    /// Capture the current composed state while retaining every accepted layer.
+    pub fn create_checkpoint(&mut self) -> Result<u32, String> {
+        self.can_merge_down().map_err(String::from)?;
+        let active_z = u32::try_from(self.manifest.active_sequence.len())
+            .map_err(|_| String::from("Active sequence is too long to checkpoint"))?;
+        let sheets = self.current_composed_sheets(active_z)?;
+        self.checkpoints.retain(|checkpoint| checkpoint.active_z != active_z);
+        self.checkpoints.push(WorkbookCheckpoint { active_z, sheets });
+        Ok(active_z)
+    }
+
+    /// Build an in-memory, history-free workbook at the current composed state.
+    /// The source workbook is unchanged; persistence as a separate file is a UI concern.
+    pub fn fresh_book_snapshot(&self) -> Result<Self, String> {
+        self.can_merge_down().map_err(String::from)?;
+        if !self.kept_notes.is_empty() {
+            return Err(String::from(
+                "Fresh book is blocked while kept notes need a disposition",
+            ));
+        }
+        let active_z = u32::try_from(self.manifest.active_sequence.len())
+            .map_err(|_| String::from("Active sequence is too long to create a fresh book"))?;
+        let sheets = self.current_composed_sheets(active_z)?;
+
+        let mut fresh = Self::new(self.id.clone(), self.title.clone());
+        fresh.calc_mode = self.calc_mode.clone();
+        fresh.sheets = sheets;
+        fresh.documents = self.documents.clone();
+        fresh.settings = self.settings.clone();
+        fresh.ai_cursor = self.ai_cursor.clone();
+        Ok(fresh)
+    }
+
+    /// Fold the active state into a new base while archiving, not deleting, prior layers.
+    pub fn lock_in(&mut self) -> Result<u32, String> {
+        self.can_merge_down().map_err(String::from)?;
+        let locked_at_z = u32::try_from(self.manifest.active_sequence.len())
+            .map_err(|_| String::from("Active sequence is too long to lock in"))?;
+        if locked_at_z == 0 {
+            return Err(String::from("There are no active layers to lock in"));
+        }
+        let new_base = self.current_composed_sheets(locked_at_z)?;
+
+        let mut archived = self.clone();
+        archived.locked_in_snapshots.clear();
+        self.locked_in_snapshots.push(LockedInSnapshot {
+            locked_at_z,
+            workbook: Box::new(archived),
+        });
+
+        self.sheets = new_base;
+        self.history.clear();
+        self.checkpoints.clear();
+        self.manifest.active_sequence.clear();
+        for entry in &mut self.manifest.layers {
+            if entry.status == LayerStatus::Accepted {
+                entry.status = LayerStatus::LockedIn;
+            }
+        }
+        if let Some(cursor) = &mut self.ai_cursor {
+            cursor.z = 0;
+        }
+        Ok(locked_at_z)
+    }
+
+    /// Browse a retained pre-lock-in segment without making it part of current composition.
+    pub fn sheet_at_locked_in_z(
+        &self,
+        snapshot_index: usize,
+        sheet_id: &str,
+        z: u32,
+    ) -> Option<Sheet> {
+        self.locked_in_snapshots
+            .get(snapshot_index)?
+            .workbook
+            .sheet_at_z(sheet_id, z)
+    }
+
+    fn current_composed_sheets(&self, active_z: u32) -> Result<Vec<Sheet>, String> {
+        let sheets = self
+            .sheets
+            .iter()
+            .map(|sheet| {
+                self.sheet_at_z(&sheet.id, active_z)
+                    .ok_or_else(|| String::from("Could not compose sheets for merge-down"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut composed = self.clone();
+        composed.sheets = sheets;
+        CalcEngine::recalculate_workbook(&mut composed)
+            .map_err(|error| format!("Could not recalculate formulas for merge-down: {}", error))?;
+        Ok(composed.sheets)
+    }
+
+    /// Record an already-approved state change as the next active layer.
     pub fn record_history_layer(
         &mut self,
         sheet_id: &str,
         changes: Vec<(Coord, Option<Cell>)>,
     ) -> Result<u32, &'static str> {
+        let address = self.next_layer_address();
+        self.add_accepted_layer(sheet_id, address, changes)
+    }
+
+    fn add_accepted_layer(
+        &mut self,
+        sheet_id: &str,
+        address: LayerAddress,
+        changes: Vec<(Coord, Option<Cell>)>,
+    ) -> Result<u32, &'static str> {
         if self.get_sheet(sheet_id).is_none() {
             return Err("Sheet not found");
         }
+        if self.manifest.get_status(&address).is_some() {
+            return Err("Layer address already exists");
+        }
         let history = self.history.entry(sheet_id.into()).or_insert_with(HistoryEngine::new);
-        history.record_layer(changes)
+        let local_z = history.record_layer(changes)?;
+        let sequence_timestamp = self.manifest.layers.len() as u64;
+        self.manifest.add_accepted_layer(address, sheet_id, local_z, sequence_timestamp);
+        Ok(self.manifest.active_sequence.len() as u32)
+    }
+
+    pub(crate) fn insert_accepted_layer(
+        &mut self,
+        sheet_id: &str,
+        address: LayerAddress,
+        local_z: u32,
+        changes: Vec<(Coord, Option<Cell>)>,
+    ) -> Result<(), &'static str> {
+        if self.get_sheet(sheet_id).is_none() {
+            return Err("Sheet not found");
+        }
+        if self.manifest.get_status(&address).is_some() {
+            return Err("Layer address already exists");
+        }
+        let history = self.history.entry(sheet_id.into()).or_insert_with(HistoryEngine::new);
+        history.insert_layer(local_z, changes)?;
+        let sequence_timestamp = self.manifest.layers.len() as u64;
+        self.manifest.add_accepted_layer(address, sheet_id, local_z, sequence_timestamp);
+        Ok(())
+    }
+
+    pub fn next_layer_address(&self) -> LayerAddress {
+        LayerAddress::new(
+            self.settings.turn_id,
+            self.manifest.next_index_for_turn(self.settings.turn_id),
+        )
+    }
+
+    pub fn stage_layer(&mut self, layer: ZLayer) -> Result<(), &'static str> {
+        if self.get_sheet(&layer.sheet_id).is_none() {
+            return Err("Sheet not found");
+        }
+        let mut validator = HistoryEngine::new();
+        validator.insert_layer(1, layer.content.clone())?;
+        if self.manifest.get_status(&layer.address).is_some() {
+            return Err("Layer address already exists");
+        }
+        if self.pending_layers.iter().any(|pending| pending.address == layer.address)
+            || self.kept_notes.iter().any(|note| note.address == layer.address)
+        {
+            return Err("Layer address already exists");
+        }
+        let timestamp = self.manifest.layers.len() as u64;
+        self.manifest.add_layer(layer.address.clone(), layer.sheet_id.clone(), timestamp);
+        self.pending_layers.push(layer);
+        Ok(())
+    }
+
+    /// Receive an external update, auto-accepting only when this sheet has a standing grant.
+    pub fn receive_layer(&mut self, layer: ZLayer) -> Result<bool, &'static str> {
+        let auto_accept = self.settings.accept_always_sheets.iter().any(|id| id == &layer.sheet_id);
+        let address = layer.address.clone();
+        self.stage_layer(layer)?;
+        if auto_accept {
+            self.accept_pending(&address)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn accept_pending(&mut self, address: &LayerAddress) -> Result<u32, &'static str> {
+        if self.manifest.get_status(address) != Some(LayerStatus::Pending) {
+            return Err("Pending layer not found");
+        }
+        let index = self.pending_layers.iter()
+            .position(|layer| layer.address == *address)
+            .ok_or("Pending layer not found")?;
+        let layer = self.pending_layers[index].clone();
+        let local_z = match self.history.get(&layer.sheet_id).map(|history| history.max_z) {
+            Some(max_z) => max_z.checked_add(1).ok_or("History Z axis is exhausted")?,
+            None => 1,
+        };
+        let history = self.history.entry(layer.sheet_id.clone()).or_insert_with(HistoryEngine::new);
+        history.insert_layer(local_z, layer.content.clone())?;
+        self.pending_layers.remove(index);
+        if !self.manifest.update_status(address, LayerStatus::Accepted) {
+            return Err("Pending layer manifest entry not found");
+        }
+        self.manifest.active_sequence.push(crate::zlayer::manifest::ActiveLayer {
+            address: address.clone(),
+            sheet_id: layer.sheet_id,
+            local_z,
+        });
+        Ok(self.manifest.active_sequence.len() as u32)
+    }
+
+    pub fn accept_pending_for_sheet(&mut self, sheet_id: &str) -> Result<usize, &'static str> {
+        let addresses: Vec<_> = self.pending_layers.iter()
+            .filter(|layer| layer.sheet_id == sheet_id)
+            .map(|layer| layer.address.clone())
+            .collect();
+        for address in &addresses {
+            self.accept_pending(address)?;
+        }
+        Ok(addresses.len())
+    }
+
+    /// A plain rejection is deliberately unrecorded and leaves no manifest entry.
+    pub fn reject_pending(&mut self, address: &LayerAddress) -> bool {
+        if self.manifest.get_status(address) != Some(LayerStatus::Pending) {
+            return false;
+        }
+        let Some(index) = self.pending_layers.iter()
+            .position(|layer| layer.address == *address)
+        else {
+            return false;
+        };
+        self.pending_layers.remove(index);
+        self.manifest.remove_layer(address);
+        true
+    }
+
+    pub fn keep_pending_as_note(&mut self, address: &LayerAddress) -> bool {
+        if self.manifest.get_status(address) != Some(LayerStatus::Pending) {
+            return false;
+        }
+        let Some(index) = self.pending_layers.iter()
+            .position(|layer| layer.address == *address)
+        else {
+            return false;
+        };
+        let mut layer = self.pending_layers[index].clone();
+        layer.status = LayerStatus::Kept;
+        if !self.manifest.update_status(address, LayerStatus::Kept) {
+            return false;
+        }
+        self.pending_layers.remove(index);
+        self.kept_notes.push(layer);
+        true
+    }
+
+    pub(crate) fn restore_kept_note(&mut self, mut layer: ZLayer) -> Result<(), &'static str> {
+        if self.get_sheet(&layer.sheet_id).is_none() {
+            return Err("Sheet not found");
+        }
+        if self.manifest.get_status(&layer.address).is_some() {
+            return Err("Layer address already exists");
+        }
+        layer.status = LayerStatus::Kept;
+        let timestamp = self.manifest.layers.len() as u64;
+        self.manifest.add_layer(layer.address.clone(), layer.sheet_id.clone(), timestamp);
+        self.manifest.update_status(&layer.address, LayerStatus::Kept);
+        self.kept_notes.push(layer);
+        Ok(())
+    }
+
+    pub fn toggle_accept_always_for_sheet(&mut self, sheet_id: &str) -> bool {
+        if let Some(index) = self.settings.accept_always_sheets.iter().position(|id| id == sheet_id) {
+            self.settings.accept_always_sheets.remove(index);
+            false
+        } else {
+            self.settings.accept_always_sheets.push(sheet_id.into());
+            true
+        }
+    }
+
+    pub fn handoff_turn(&mut self) -> Result<(), &'static str> {
+        self.settings.turn_id = self.settings.turn_id.checked_add(1).ok_or("Turn counter is exhausted")?;
+        self.settings.turn_owner = match self.settings.turn_owner {
+            TurnOwner::Human => TurnOwner::Assistant,
+            TurnOwner::Assistant => TurnOwner::Human,
+        };
+        Ok(())
+    }
+
+    pub fn has_pending_layers(&self) -> bool {
+        !self.pending_layers.is_empty()
+    }
+
+    /// Shared guard for all merge-down operations.
+    pub fn can_merge_down(&self) -> Result<(), &'static str> {
+        if self.has_pending_layers() {
+            Err("Review or discard pending layers before merging down")
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn ensure_history_provenance(&mut self) {
+        // Legacy histories are considered accepted state, but their existing
+        // placeholder hashes are intentionally not regenerated or extended.
+        let missing: Vec<_> = self.history.iter()
+            .flat_map(|(sheet_id, history)| history.layers.keys().map(move |&local_z| (sheet_id.clone(), local_z)))
+            .filter(|(sheet_id, local_z)| !self.manifest.active_sequence.iter().any(|active| {
+                active.sheet_id == *sheet_id && active.local_z == *local_z
+            }))
+            .collect();
+        for (sheet_id, local_z) in missing {
+            let address = self.next_layer_address();
+            let timestamp = self.manifest.layers.len() as u64;
+            self.manifest.add_accepted_layer(address, sheet_id, local_z, timestamp);
+        }
     }
 
     /// Dynamically computes the Table of Contents (TOC) anchored at (maxX + 1, maxY + 1).

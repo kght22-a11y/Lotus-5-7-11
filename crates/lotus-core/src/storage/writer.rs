@@ -4,6 +4,7 @@
 use alloc::{format, string::String, vec::Vec};
 
 use crate::model::{Cell, CellValue, Workbook};
+use crate::zlayer::{LayerStatus, TurnOwner};
 
 /// Serializes a `Workbook` into a `.lotus` byte buffer.
 ///
@@ -50,27 +51,7 @@ pub fn serialize_workbook(wb: &Workbook) -> Vec<u8> {
 
     // 3. Sheets and Cells
     for sheet in &wb.sheets {
-        let sheet_header = format!(
-            "  <sheet id=\"{}\" name=\"{}\" defColW=\"{}\" defRowH=\"{}\">\n",
-            escape_attr(&sheet.id),
-            escape_attr(&sheet.name),
-            sheet.default_col_width,
-            sheet.default_row_height
-        );
-        out.extend_from_slice(sheet_header.as_bytes());
-
-        for (col, width) in &sheet.col_widths {
-            out.extend_from_slice(format!("    <col index=\"{}\" w=\"{}\" />\n", col, width).as_bytes());
-        }
-        for (row, height) in &sheet.row_heights {
-            out.extend_from_slice(format!("    <row index=\"{}\" h=\"{}\" />\n", row, height).as_bytes());
-        }
-
-        for cell in sheet.cells.values() {
-            write_cell(&mut out, cell);
-        }
-
-        out.extend_from_slice(b"  </sheet>\n");
+        write_sheet(&mut out, sheet, "  ");
     }
 
     // 4. Embedded Documents
@@ -91,36 +72,226 @@ pub fn serialize_workbook(wb: &Workbook) -> Vec<u8> {
         out.extend_from_slice(b"  </documents>\n");
     }
 
-    // 5. Historical Z-layer overlays. Base sheet content is Z=0.
-    if !wb.history.is_empty() {
+    // 5. Settings are persisted outside the base sheets.
+    let turn_owner = match wb.settings.turn_owner {
+        TurnOwner::Human => "human",
+        TurnOwner::Assistant => "assistant",
+    };
+    out.extend_from_slice(
+        format!(
+            "\n  <settings turnOwner=\"{}\" turnId=\"{}\">\n",
+            turn_owner, wb.settings.turn_id
+        )
+        .as_bytes(),
+    );
+    for sheet_id in &wb.settings.accept_always_sheets {
+        out.extend_from_slice(
+            format!("    <acceptAlways sheet=\"{}\" />\n", escape_attr(sheet_id)).as_bytes(),
+        );
+    }
+    out.extend_from_slice(b"  </settings>\n");
+
+    // 6. Accepted state layers, emitted in workbook-wide active order.
+    if !wb.manifest.active_sequence.is_empty() {
         out.extend_from_slice(b"\n  <history>\n");
-        for (sheet_id, history) in &wb.history {
-            for (z, records) in &history.layers {
-                out.extend_from_slice(
-                    format!("    <layer sheet=\"{}\" z=\"{}\">\n", escape_attr(sheet_id), z).as_bytes(),
+        for (active_z, active) in wb.manifest.active_sequence.iter().enumerate() {
+            if let Some(records) = wb.history
+                .get(&active.sheet_id)
+                .and_then(|history| history.layers.get(&active.local_z))
+            {
+                write_layer(
+                    &mut out,
+                    &active.sheet_id,
+                    &active.address,
+                    Some((active_z as u32 + 1, active.local_z)),
+                    wb.manifest.layers.iter()
+                        .find(|entry| entry.address == active.address)
+                        .map_or(active_z as u64, |entry| entry.timestamp),
+                    records,
                 );
-                for record in records {
-                    if let Some(cell) = &record.cell {
-                        write_cell(&mut out, cell);
-                    } else {
-                        out.extend_from_slice(
-                            format!("    <delete ref=\"{}\" />\n", record.coord.to_a1()).as_bytes(),
-                        );
-                    }
-                }
-                out.extend_from_slice(b"    </layer>\n");
             }
         }
         out.extend_from_slice(b"  </history>\n");
     }
 
-    // 6. Closing Tag
+    // 7. Pending updates and kept notes never participate in sheet composition.
+    if !wb.pending_layers.is_empty() {
+        out.extend_from_slice(b"\n  <pending>\n");
+        for layer in &wb.pending_layers {
+            let order = wb.manifest.layers.iter()
+                .find(|entry| entry.address == layer.address)
+                .map_or(0, |entry| entry.timestamp);
+            write_pending_layer(&mut out, layer, order);
+        }
+        out.extend_from_slice(b"  </pending>\n");
+    }
+    if !wb.kept_notes.is_empty() {
+        out.extend_from_slice(b"\n  <notes>\n");
+        for layer in &wb.kept_notes {
+            let order = wb.manifest.layers.iter()
+                .find(|entry| entry.address == layer.address)
+                .map_or(0, |entry| entry.timestamp);
+            write_pending_layer(&mut out, layer, order);
+        }
+        out.extend_from_slice(b"  </notes>\n");
+    }
+
+    // 8. Checkpoints retain derived snapshots without replacing accepted history.
+    if !wb.checkpoints.is_empty() {
+        out.extend_from_slice(b"\n  <checkpoints>\n");
+        for checkpoint in &wb.checkpoints {
+            out.extend_from_slice(
+                format!("    <checkpoint z=\"{}\">\n", checkpoint.active_z).as_bytes(),
+            );
+            for sheet in &checkpoint.sheets {
+                write_sheet(&mut out, sheet, "      ");
+            }
+            out.extend_from_slice(b"    </checkpoint>\n");
+        }
+        out.extend_from_slice(b"  </checkpoints>\n");
+    }
+
+    // 9. Locked-in layers remain addressable provenance outside active composition.
+    let locked_layers: Vec<_> = wb
+        .manifest
+        .layers
+        .iter()
+        .filter(|entry| entry.status == LayerStatus::LockedIn)
+        .collect();
+    if !locked_layers.is_empty() {
+        out.extend_from_slice(b"\n  <lockedLayers>\n");
+        for entry in locked_layers {
+            out.extend_from_slice(
+                format!(
+                    "    <lockedLayer sheet=\"{}\" turn=\"{}\" index=\"{}\" order=\"{}\" />\n",
+                    escape_attr(&entry.sheet_id),
+                    entry.address.turn,
+                    entry.address.index,
+                    entry.timestamp
+                )
+                .as_bytes(),
+            );
+        }
+        out.extend_from_slice(b"  </lockedLayers>\n");
+    }
+
+    // 10. Historical segments remain available for browsing but not composition.
+    if !wb.locked_in_snapshots.is_empty() {
+        out.extend_from_slice(b"\n  <lockedInSnapshots>\n");
+        for snapshot in &wb.locked_in_snapshots {
+            let archived = serialize_workbook(&snapshot.workbook);
+            out.extend_from_slice(
+                format!(
+                    "    <lockedInSnapshot z=\"{}\" bytes=\"{}\">",
+                    snapshot.locked_at_z,
+                    archived.len()
+                )
+                .as_bytes(),
+            );
+            out.extend_from_slice(&archived);
+            out.extend_from_slice(b"</lockedInSnapshot>\n");
+        }
+        out.extend_from_slice(b"  </lockedInSnapshots>\n");
+    }
+
+    // 11. Closing Tag
     out.extend_from_slice(b"</workbook>\n");
 
     out
 }
 
+fn write_sheet(out: &mut Vec<u8>, sheet: &crate::model::Sheet, indent: &str) {
+    let child_indent = format!("{}  ", indent);
+    out.extend_from_slice(
+        format!(
+            "{}<sheet id=\"{}\" name=\"{}\" defColW=\"{}\" defRowH=\"{}\">\n",
+            indent,
+            escape_attr(&sheet.id),
+            escape_attr(&sheet.name),
+            sheet.default_col_width,
+            sheet.default_row_height
+        )
+        .as_bytes(),
+    );
+
+    for (col, width) in &sheet.col_widths {
+        out.extend_from_slice(
+            format!("{}<col index=\"{}\" w=\"{}\" />\n", child_indent, col, width).as_bytes(),
+        );
+    }
+    for (row, height) in &sheet.row_heights {
+        out.extend_from_slice(
+            format!("{}<row index=\"{}\" h=\"{}\" />\n", child_indent, row, height).as_bytes(),
+        );
+    }
+    for cell in sheet.cells.values() {
+        write_cell_with_indent(out, cell, &child_indent);
+    }
+    out.extend_from_slice(format!("{}</sheet>\n", indent).as_bytes());
+}
+
+fn write_layer(
+    out: &mut Vec<u8>,
+    sheet_id: &str,
+    address: &crate::zlayer::LayerAddress,
+    z: Option<(u32, u32)>,
+    order: u64,
+    records: &[crate::history::HistoricalRecord],
+) {
+    let z_attrs = z.map_or_else(String::new, |(active_z, local_z)| {
+        format!(" z=\"{}\" localZ=\"{}\"", active_z, local_z)
+    });
+    out.extend_from_slice(
+        format!(
+            "    <layer sheet=\"{}\" turn=\"{}\" index=\"{}\" order=\"{}\"{}>\n",
+            escape_attr(sheet_id),
+            address.turn,
+            address.index,
+            order,
+            z_attrs
+        )
+        .as_bytes(),
+    );
+    for record in records {
+        if let Some(cell) = &record.cell {
+            write_cell(out, cell);
+        } else {
+            out.extend_from_slice(
+                format!("      <delete ref=\"{}\" />\n", record.coord.to_a1()).as_bytes(),
+            );
+        }
+    }
+    out.extend_from_slice(b"    </layer>\n");
+}
+
+fn write_pending_layer(out: &mut Vec<u8>, layer: &crate::zlayer::ZLayer, order: u64) {
+    out.extend_from_slice(
+        format!(
+            "    <layer sheet=\"{}\" turn=\"{}\" index=\"{}\" order=\"{}\">\n",
+            escape_attr(&layer.sheet_id),
+            layer.address.turn,
+            layer.address.index,
+            order
+        )
+        .as_bytes(),
+    );
+    for (coord, cell) in &layer.content {
+        if let Some(cell) = cell {
+            write_cell(out, cell);
+        } else {
+            out.extend_from_slice(
+                format!("      <delete ref=\"{}\" />\n", coord.to_a1()).as_bytes(),
+            );
+        }
+    }
+    out.extend_from_slice(b"    </layer>\n");
+}
+
 fn write_cell(out: &mut Vec<u8>, cell: &Cell) {
+    write_cell_with_indent(out, cell, "    ");
+}
+
+fn write_cell_with_indent(out: &mut Vec<u8>, cell: &Cell, indent: &str) {
     let mut attrs = format!(" ref=\"{}\"", cell.coord.to_a1());
 
     if let Some(ref id) = cell.id {
@@ -148,23 +319,24 @@ fn write_cell(out: &mut Vec<u8>, cell: &Cell) {
 
     match &cell.value {
         CellValue::Empty => {
-            let line = format!("    <cell{} type=\"empty\" />\n", attrs);
+            let line = format!("{}<cell{} type=\"empty\" />\n", indent, attrs);
             out.extend_from_slice(line.as_bytes());
         }
         CellValue::Number(n) => {
-            let line = format!("    <cell{} type=\"number\">{}</cell>\n", attrs, n);
+            let line = format!("{}<cell{} type=\"number\">{}</cell>\n", indent, attrs, n);
             out.extend_from_slice(line.as_bytes());
         }
         CellValue::Text(t) => {
             let line = format!(
-                "    <cell{} type=\"text\">{}</cell>\n",
+                "{}<cell{} type=\"text\">{}</cell>\n",
+                indent,
                 attrs,
                 escape_xml_text(t)
             );
             out.extend_from_slice(line.as_bytes());
         }
         CellValue::Boolean(b) => {
-            let line = format!("    <cell{} type=\"boolean\">{}</cell>\n", attrs, b);
+            let line = format!("{}<cell{} type=\"boolean\">{}</cell>\n", indent, attrs, b);
             out.extend_from_slice(line.as_bytes());
         }
         CellValue::Formula {
@@ -191,7 +363,8 @@ fn write_cell(out: &mut Vec<u8>, cell: &Cell) {
             };
 
             let line = format!(
-                "    <cell{} type=\"formula\" formula=\"{}\"{}>{}</cell>\n",
+                "{}<cell{} type=\"formula\" formula=\"{}\"{}>{}</cell>\n",
+                indent,
                 attrs,
                 escape_attr(expr),
                 cache_attr,
@@ -206,14 +379,15 @@ fn write_cell(out: &mut Vec<u8>, cell: &Cell) {
             if !cell.basic_writes.is_empty() {
                 attrs.push_str(&format!(" writes=\"{}\"", escape_attr(&cell.basic_writes.join(","))));
             }
-            let open = format!("    <cell{} type=\"basic\" bytes=\"{}\">", attrs, source.as_bytes().len());
+            let open = format!("{}<cell{} type=\"basic\" bytes=\"{}\">", indent, attrs, source.as_bytes().len());
             out.extend_from_slice(open.as_bytes());
             out.extend_from_slice(source.as_bytes());
             out.extend_from_slice(b"</cell>\n");
         }
         CellValue::Blob { bytes } => {
             let open = format!(
-                "    <cell{} type=\"blob\" bytes=\"{}\">",
+                "{}<cell{} type=\"blob\" bytes=\"{}\">",
+                indent,
                 attrs,
                 bytes.len()
             );
@@ -224,7 +398,8 @@ fn write_cell(out: &mut Vec<u8>, cell: &Cell) {
         }
         CellValue::Error(e) => {
             let line = format!(
-                "    <cell{} type=\"error\">{}</cell>\n",
+                "{}<cell{} type=\"error\">{}</cell>\n",
+                indent,
                 attrs,
                 escape_xml_text(e)
             );

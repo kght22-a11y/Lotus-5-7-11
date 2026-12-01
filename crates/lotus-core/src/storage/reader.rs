@@ -1,15 +1,33 @@
 //! Deserialization of Lotus 5-7-11 workbooks from the uncompressed hybrid format.
 
 #[cfg(not(feature = "std"))]
-use alloc::{string::String, string::ToString, vec::Vec};
+use alloc::{boxed::Box, string::String, string::ToString, vec::Vec};
 
-use crate::zlayer::LayerAddress;
 use crate::model::{
     cell::{Cell, CellValue},
     coord::Coord,
     sheet::Sheet,
-    workbook::{CursorTarget, Workbook},
+    workbook::{CursorTarget, LockedInSnapshot, Workbook, WorkbookCheckpoint},
 };
+use crate::zlayer::{LayerAddress, LayerStatus, TurnOwner, ZLayer};
+use crate::zlayer::manifest::ManifestEntry;
+
+#[derive(Clone, Copy)]
+enum LayerDestination {
+    Accepted,
+    Pending,
+    Notes,
+    External,
+}
+
+struct OpenLayer {
+    sheet_id: String,
+    z: u32,
+    address: Option<LayerAddress>,
+    order: Option<u64>,
+    changes: Vec<(Coord, Option<Cell>)>,
+    destination: LayerDestination,
+}
 
 #[derive(Debug)]
 pub enum ParseError {
@@ -18,6 +36,8 @@ pub enum ParseError {
     MalformedAttribute(usize),
     MissingAttribute(&'static str),
     InvalidHistory(String),
+    InvalidCheckpoint(String),
+    InvalidSettings(String),
     InvalidCoordinate(String),
     InvalidNumber(String),
     InvalidFormulaCache(String),
@@ -26,25 +46,18 @@ pub enum ParseError {
 
 /// Process pending z-layers and update workbook manifest and merkle chain during load/reload.
 pub fn process_pending_zlayers(workbook: &mut Workbook) {
-    for (sheet_idx, (_sheet_id, engine)) in workbook.history.iter().enumerate() {
-        for &z in engine.layers.keys() {
-            let address = LayerAddress::new(z, sheet_idx as u32);
-            if workbook.manifest.get_status(&address).is_none() {
-                workbook.manifest.add_layer(address.clone(), z as u64);
-            }
-            if workbook.merkle_chain.verify_node(&address).is_none() {
-                workbook.merkle_chain.add_layer(&address);
-            }
-        }
-    }
+    workbook.ensure_history_provenance();
 }
 
 pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
     let mut scanner = Scanner::new(input);
     let mut workbook = Workbook::new("wb", "Lotus Workbook");
     let mut current_sheet: Option<Sheet> = None;
-    let mut current_layer: Option<(String, u32, Vec<(Coord, Option<Cell>)>)> = None;
+    let mut current_checkpoint: Option<WorkbookCheckpoint> = None;
+    let mut current_layer: Option<OpenLayer> = None;
     let mut open_history_containers = 0usize;
+    let mut layer_destination = LayerDestination::Accepted;
+    let mut workbook_closed = false;
 
     while !scanner.is_eof() {
         scanner.skip_whitespace_and_comments();
@@ -67,6 +80,39 @@ pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
                         if let Some(calc) = tag.get_attr("calculation") {
                             workbook.calc_mode = calc.to_string();
                         }
+                    } else {
+                        workbook_closed = true;
+                    }
+                }
+                "settings" => {
+                    if !tag.is_closing {
+                        workbook.settings.turn_owner = match tag.get_attr("turnOwner") {
+                            Some("human") | None => TurnOwner::Human,
+                            Some("assistant") => TurnOwner::Assistant,
+                            Some(value) => return Err(ParseError::InvalidSettings(
+                                format!("Unknown turn owner '{}'", value),
+                            )),
+                        };
+                        if let Some(value) = tag.get_attr("turnId") {
+                            workbook.settings.turn_id = value.parse().map_err(|_| {
+                                ParseError::InvalidSettings("Invalid turn identifier".into())
+                            })?;
+                        }
+                    }
+                }
+                "acceptAlways" => {
+                    if !tag.is_closing {
+                        let sheet_id = tag.get_attr_unescaped("sheet")
+                            .ok_or(ParseError::MissingAttribute("sheet"))?;
+                        if workbook.get_sheet(&sheet_id).is_none() {
+                            return Err(ParseError::InvalidSettings(format!(
+                                "Accept-always refers to unknown sheet '{}'",
+                                sheet_id
+                            )));
+                        }
+                        if !workbook.settings.accept_always_sheets.contains(&sheet_id) {
+                            workbook.settings.accept_always_sheets.push(sheet_id);
+                        }
                     }
                 }
                 "toc" => {
@@ -78,7 +124,11 @@ pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
                 "sheet" => {
                     if tag.is_closing {
                         if let Some(sheet) = current_sheet.take() {
-                            workbook.sheets.push(sheet);
+                            if let Some(checkpoint) = current_checkpoint.as_mut() {
+                                checkpoint.sheets.push(sheet);
+                            } else {
+                                workbook.sheets.push(sheet);
+                            }
                         }
                     } else {
                         let id = tag.get_attr_unescaped("id").unwrap_or_else(|| "sheet".to_string());
@@ -89,45 +139,189 @@ pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
                         current_sheet = Some(sheet);
                     }
                 }
+                "checkpoint" => {
+                    if tag.is_closing {
+                        if current_sheet.is_some() {
+                            return Err(ParseError::InvalidCheckpoint(
+                                "Checkpoint closed before its sheet".into(),
+                            ));
+                        }
+                        let checkpoint = current_checkpoint.take().ok_or_else(|| {
+                            ParseError::InvalidCheckpoint(
+                                "Closing checkpoint without an open checkpoint".into(),
+                            )
+                        })?;
+                        workbook.checkpoints.push(checkpoint);
+                    } else {
+                        if current_checkpoint.is_some() || current_sheet.is_some() {
+                            return Err(ParseError::InvalidCheckpoint(
+                                "Nested checkpoints are not allowed".into(),
+                            ));
+                        }
+                        let active_z = tag
+                            .get_attr("z")
+                            .ok_or(ParseError::MissingAttribute("z"))?
+                            .parse::<u32>()
+                            .map_err(|_| {
+                                ParseError::InvalidCheckpoint(
+                                    "Invalid checkpoint Z position".into(),
+                                )
+                            })?;
+                        let checkpoint = WorkbookCheckpoint {
+                            active_z,
+                            sheets: Vec::new(),
+                        };
+                        if tag.is_self_closing {
+                            workbook.checkpoints.push(checkpoint);
+                        } else {
+                            current_checkpoint = Some(checkpoint);
+                        }
+                    }
+                }
                 "documents" => {
                     // Container tag, scanner will process child document tags
+                }
+                "checkpoints" => {
+                    // Container tag, scanner will process individual checkpoint snapshots
+                }
+                "lockedLayer" => {
+                    if !tag.is_closing {
+                        let sheet_id = tag
+                            .get_attr_unescaped("sheet")
+                            .ok_or(ParseError::MissingAttribute("sheet"))?;
+                        let turn = tag
+                            .get_attr("turn")
+                            .ok_or(ParseError::MissingAttribute("turn"))?
+                            .parse::<u32>()
+                            .map_err(|_| ParseError::InvalidHistory("Invalid locked layer turn".into()))?;
+                        let index = tag
+                            .get_attr("index")
+                            .ok_or(ParseError::MissingAttribute("index"))?
+                            .parse::<u32>()
+                            .map_err(|_| ParseError::InvalidHistory("Invalid locked layer index".into()))?;
+                        let timestamp = tag
+                            .get_attr("order")
+                            .ok_or(ParseError::MissingAttribute("order"))?
+                            .parse::<u64>()
+                            .map_err(|_| ParseError::InvalidHistory("Invalid locked layer order".into()))?;
+                        workbook.manifest.layers.push(ManifestEntry {
+                            address: LayerAddress::new(turn, index),
+                            sheet_id,
+                            status: LayerStatus::LockedIn,
+                            timestamp,
+                        });
+                    }
+                }
+                "lockedInSnapshot" => {
+                    if !tag.is_closing {
+                        let locked_at_z = tag
+                            .get_attr("z")
+                            .ok_or(ParseError::MissingAttribute("z"))?
+                            .parse::<u32>()
+                            .map_err(|_| ParseError::InvalidHistory("Invalid lock-in Z position".into()))?;
+                        let len = tag
+                            .get_attr("bytes")
+                            .ok_or(ParseError::MissingAttribute("bytes"))?
+                            .parse::<usize>()
+                            .map_err(|_| ParseError::InvalidHistory("Invalid lock-in snapshot size".into()))?;
+                        let bytes = scanner.consume_exact_bytes(len)?;
+                        scanner.expect_closing_tag("lockedInSnapshot")?;
+                        let archived = deserialize_workbook(bytes).map_err(|error| {
+                            ParseError::InvalidHistory(format!(
+                                "Invalid locked-in snapshot: {:?}",
+                                error
+                            ))
+                        })?;
+                        workbook.locked_in_snapshots.push(LockedInSnapshot {
+                            locked_at_z,
+                            workbook: Box::new(archived),
+                        });
+                    }
+                }
+                "lockedLayers" | "lockedInSnapshots" => {
+                    // Container tags; children are parsed individually.
                 }
                 "history" => {
                     if tag.is_closing {
                         open_history_containers = open_history_containers.checked_sub(1)
                             .ok_or_else(|| ParseError::InvalidHistory("Closing history without an open history block".into()))?;
+                        layer_destination = LayerDestination::Accepted;
                     } else if !tag.is_self_closing {
                         open_history_containers += 1;
+                        layer_destination = if workbook_closed {
+                            LayerDestination::External
+                        } else {
+                            LayerDestination::Accepted
+                        };
+                    }
+                }
+                "pending" => {
+                    if tag.is_closing {
+                        layer_destination = LayerDestination::Accepted;
+                    } else {
+                        layer_destination = LayerDestination::Pending;
+                    }
+                }
+                "notes" => {
+                    if tag.is_closing {
+                        layer_destination = LayerDestination::Accepted;
+                    } else {
+                        layer_destination = LayerDestination::Notes;
                     }
                 }
                 "layer" => {
                     if tag.is_closing {
-                        let (sheet_id, z, changes) = current_layer.take().ok_or_else(|| {
+                        let open_layer = current_layer.take().ok_or_else(|| {
                             ParseError::InvalidHistory("Closing layer without an open layer".into())
                         })?;
-                        if workbook.get_sheet(&sheet_id).is_none() {
-                            return Err(ParseError::InvalidHistory(format!("Unknown history sheet '{}'", sheet_id)));
-                        }
-                        workbook.history.entry(sheet_id.clone()).or_insert_with(crate::history::HistoryEngine::new)
-                            .insert_layer(z, changes)
-                            .map_err(|message| ParseError::InvalidHistory(message.into()))?;
+                        finish_layer(&mut workbook, open_layer)?;
                     } else {
                         if current_layer.is_some() {
                             return Err(ParseError::InvalidHistory("Nested history layers are not allowed".into()));
                         }
                         let sheet_id = tag.get_attr_unescaped("sheet")
                             .ok_or(ParseError::MissingAttribute("sheet"))?;
-                        let z = tag.get_attr("z").and_then(|value| value.parse::<u32>().ok())
-                            .ok_or(ParseError::MissingAttribute("z"))?;
-                        if tag.is_self_closing {
-                            if workbook.get_sheet(&sheet_id).is_none() {
-                                return Err(ParseError::InvalidHistory(format!("Unknown history sheet '{}'", sheet_id)));
-                            }
-                            workbook.history.entry(sheet_id.clone()).or_insert_with(crate::history::HistoryEngine::new)
-                                .insert_layer(z, Vec::new())
-                                .map_err(|message| ParseError::InvalidHistory(message.into()))?;
+                        let z = match tag.get_attr("localZ").or_else(|| tag.get_attr("z")) {
+                            Some(value) => value.parse::<u32>().map_err(|_| {
+                                ParseError::InvalidHistory("Invalid layer Z position".into())
+                            })?,
+                            None => 0,
+                        };
+                        let turn = tag.get_attr("turn").map(|value| value.parse::<u32>())
+                            .transpose()
+                            .map_err(|_| ParseError::InvalidHistory("Invalid layer turn".into()))?;
+                        let index = tag.get_attr("index").map(|value| value.parse::<u32>())
+                            .transpose()
+                            .map_err(|_| ParseError::InvalidHistory("Invalid layer index".into()))?;
+                        let order = tag.get_attr("order").map(|value| value.parse::<u64>())
+                            .transpose()
+                            .map_err(|_| ParseError::InvalidHistory("Invalid manifest order".into()))?;
+                        if tag.get_attr("turn").is_some() != tag.get_attr("index").is_some() {
+                            return Err(ParseError::InvalidHistory(
+                                "Layer address requires both turn and index".into(),
+                            ));
+                        }
+                        let destination = if matches!(layer_destination, LayerDestination::Accepted) && workbook_closed {
+                            LayerDestination::External
                         } else {
-                            current_layer = Some((sheet_id, z, Vec::new()));
+                            layer_destination
+                        };
+                        let address = match (turn, index) {
+                            (Some(turn), Some(index)) => Some(LayerAddress::new(turn, index)),
+                            _ => None,
+                        };
+                        let open_layer = OpenLayer {
+                            sheet_id,
+                            z,
+                            address,
+                            order,
+                            changes: Vec::new(),
+                            destination,
+                        };
+                        if tag.is_self_closing {
+                            finish_layer(&mut workbook, open_layer)?;
+                        } else {
+                            current_layer = Some(open_layer);
                         }
                     }
                 }
@@ -135,13 +329,13 @@ pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
                     if tag.is_closing || !tag.is_self_closing {
                         return Err(ParseError::InvalidHistory("History deletions must use self-closing <delete /> tags".into()));
                     }
-                    let (_, _, changes) = current_layer.as_mut().ok_or_else(|| {
+                    let open_layer = current_layer.as_mut().ok_or_else(|| {
                         ParseError::InvalidHistory("Deletion outside a history layer".into())
                     })?;
                     let coord_str = tag.get_attr("ref").ok_or(ParseError::MissingAttribute("ref"))?;
                     let coord = Coord::parse_a1(coord_str)
                         .ok_or_else(|| ParseError::InvalidCoordinate(coord_str.to_string()))?;
-                    changes.push((coord, None));
+                    open_layer.changes.push((coord, None));
                 }
                 "col" => {
                     if tag.is_self_closing {
@@ -288,24 +482,7 @@ pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
                                         .trim();
                                     CellValue::Error(unescape_xml(s))
                                 }
-                                "cursor" => {
-                    if !tag.is_closing {
-                        let sheet_id = tag.get_attr_unescaped("sheet").unwrap_or_default();
-                        let x = tag.get_attr("x").and_then(|s| s.parse::<usize>().ok());
-                        let y = tag.get_attr("y").and_then(|s| s.parse::<usize>().ok());
-                        let z = tag.get_attr("z").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-                        if !sheet_id.is_empty() {
-                            if let (Some(x), Some(y)) = (x, y) {
-                                workbook.ai_cursor = Some(CursorTarget {
-                                    sheet: sheet_id,
-                                    coord: Coord::new(x.try_into().unwrap(), y.try_into().unwrap()),
-                                    z,
-                                });
-                            }
-                        }
-                    }
-                }
-                _ => {
+                                _ => {
                                     scanner.consume_until_closing_tag("cell")?;
                                     CellValue::Empty
                                 }
@@ -332,8 +509,8 @@ pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
                                 .split(',').map(str::trim).filter(|name| !name.is_empty()).map(ToString::to_string).collect();
                         }
 
-                        if let Some((_, _, changes)) = current_layer.as_mut() {
-                            changes.push((coord, Some(cell)));
+                        if let Some(open_layer) = current_layer.as_mut() {
+                            open_layer.changes.push((coord, Some(cell)));
                         } else if let Some(ref mut sheet) = current_sheet {
                             sheet.set_cell(cell);
                         }
@@ -342,8 +519,8 @@ pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
                 "cursor" => {
                     if !tag.is_closing {
                         let sheet_id = tag.get_attr_unescaped("sheet").unwrap_or_default();
-                        let x = tag.get_attr("x").and_then(|s| s.parse::<usize>().ok());
-                        let y = tag.get_attr("y").and_then(|s| s.parse::<usize>().ok());
+                        let x = tag.get_attr("x").and_then(|s| s.parse::<u32>().ok());
+                        let y = tag.get_attr("y").and_then(|s| s.parse::<u32>().ok());
                         let z = tag.get_attr("z").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
                         if !sheet_id.is_empty() {
                             if let (Some(x), Some(y)) = (x, y) {
@@ -368,7 +545,11 @@ pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
         }
     }
 
-    if current_layer.is_some() || open_history_containers != 0 {
+    if current_layer.is_some()
+        || current_sheet.is_some()
+        || current_checkpoint.is_some()
+        || open_history_containers != 0
+    {
         return Err(ParseError::UnexpectedEof);
     }
     if let Some(sheet) = current_sheet.take() {
@@ -386,8 +567,56 @@ pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
     }
 
     process_pending_zlayers(&mut workbook);
+    workbook.manifest.sort_by_timestamp();
 
     Ok(workbook)
+}
+
+fn finish_layer(workbook: &mut Workbook, layer: OpenLayer) -> Result<(), ParseError> {
+    if workbook.get_sheet(&layer.sheet_id).is_none() {
+        return Err(ParseError::InvalidHistory(format!(
+            "Unknown history sheet '{}'",
+            layer.sheet_id
+        )));
+    }
+
+    match layer.destination {
+        LayerDestination::Accepted => {
+            if layer.z == 0 {
+                return Err(ParseError::MissingAttribute("z"));
+            }
+            let address = layer.address.unwrap_or_else(|| workbook.next_layer_address());
+            workbook
+                .insert_accepted_layer(&layer.sheet_id, address.clone(), layer.z, layer.changes)
+                .map_err(|message| ParseError::InvalidHistory(message.into()))?;
+            if let Some(order) = layer.order {
+                workbook.manifest.set_timestamp(&address, order);
+            }
+        }
+        LayerDestination::Pending | LayerDestination::External => {
+            let address = layer.address.unwrap_or_else(|| workbook.next_layer_address());
+            let zlayer = ZLayer::new(address.clone(), layer.sheet_id, layer.changes);
+            if matches!(layer.destination, LayerDestination::External) {
+                workbook.receive_layer(zlayer).map(|_| ())
+            } else {
+                workbook.stage_layer(zlayer)
+            }
+            .map_err(|message| ParseError::InvalidHistory(message.into()))?;
+            if let Some(order) = layer.order {
+                workbook.manifest.set_timestamp(&address, order);
+            }
+        }
+        LayerDestination::Notes => {
+            let address = layer.address.unwrap_or_else(|| workbook.next_layer_address());
+            workbook
+                .restore_kept_note(ZLayer::new(address.clone(), layer.sheet_id, layer.changes))
+                .map_err(|message| ParseError::InvalidHistory(message.into()))?;
+            if let Some(order) = layer.order {
+                workbook.manifest.set_timestamp(&address, order);
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Tag<'a> {

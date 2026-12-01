@@ -33,6 +33,7 @@
 //! | Ctrl+F / Ctrl+G         | find / go to                                        |
 //! | Ctrl+0 / Ctrl+9         | collapse column / row (add Shift to expand)         |
 //! | Ctrl+S                  | save                                                |
+//! | Ctrl+Enter              | hand off turn ownership                            |
 //!
 //! While a cell is being edited, the same keys act as a text editor: arrows,
 //! Home/End, Ctrl+arrows (words), Shift to select, Ctrl+A/C/X/V.
@@ -59,9 +60,12 @@ use crate::{
     calc::{refs::MAX_COL, CalcEngine},
     model::{Cell, CellValue, Coord, Sheet, VectorBuffer, Workbook},
     ops::{self, Axis},
-    storage::{deserialize_workbook, serialize_workbook},
+    storage::{
+        deserialize_layer_batch, deserialize_workbook, serialize_layer_batch, serialize_workbook,
+    },
     tui::{MenuAction, WorkspaceSession},
-    view::{Bitmap, ContextMenu, ContextMenuAction, HersheyFont, VectorWorkspaceView},
+    view::{workspace_view::ResizeBoundary, Bitmap, ContextMenu, ContextMenuAction, HersheyFont, VectorWorkspaceView},
+    zlayer::ZLayer,
 };
 
 const MIN_WIDTH: usize = 400;
@@ -83,6 +87,13 @@ struct Snapshot {
     cursor: Coord,
 }
 
+struct MouseResize {
+    boundary: ResizeBoundary,
+    start_position: f32,
+    initial_size: f32,
+    snapshot: Snapshot,
+}
+
 /// A question asked on the edit line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Prompt {
@@ -90,6 +101,8 @@ enum Prompt {
     GoTo,
     ColumnWidth,
     RowHeight,
+    FileImportCell,
+    FileExportCell,
 }
 
 /// What the last Copy put on the clipboard, so a Paste of that same text can
@@ -124,6 +137,7 @@ pub struct App {
     /// (one Undo step for the whole run, not one per press).
     resize_chain: Option<(bool, u32)>,
     dragging: bool,
+    mouse_resize: Option<MouseResize>,
 }
 
 impl App {
@@ -183,6 +197,7 @@ impl App {
             collapsed_rows: BTreeMap::new(),
             resize_chain: None,
             dragging: false,
+            mouse_resize: None,
         };
         app.sync_ai_cursor();
         app
@@ -273,6 +288,36 @@ impl App {
             self.dirty = true;
             return;
         }
+        if let Some(resize) = &self.mouse_resize {
+            if !left_down {
+                self.end_drag();
+                return;
+            }
+            let boundary = resize.boundary;
+            let start_position = resize.start_position;
+            let initial_size = resize.initial_size;
+            let (position, idx) = match boundary {
+                ResizeBoundary::Column(_) => (x, self.active_index()),
+                ResizeBoundary::Row(_) => (y, self.active_index()),
+            };
+            let size = initial_size + position - start_position;
+            let sheet = &mut self.workbook.sheets[idx];
+            let status = match boundary {
+                ResizeBoundary::Column(col) => {
+                    let width = size.clamp(10.0, MAX_COL_WIDTH);
+                    sheet.set_col_width(col, width);
+                    format!("Column width {}", sheet.col_width(col))
+                }
+                ResizeBoundary::Row(row) => {
+                    let height = size.clamp(8.0, MAX_ROW_HEIGHT);
+                    sheet.set_row_height(row, height);
+                    format!("Row height {}", sheet.row_height(row))
+                }
+            };
+            self.session.status_message = status;
+            self.dirty = true;
+            return;
+        }
         if !self.dragging {
             return;
         }
@@ -289,6 +334,16 @@ impl App {
     }
 
     fn end_drag(&mut self) {
+        if let Some(resize) = self.mouse_resize.take() {
+            let idx = resize.snapshot.sheet_index;
+            let changed = match resize.boundary {
+                ResizeBoundary::Column(col) => self.workbook.sheets[idx].col_width(col) != resize.initial_size,
+                ResizeBoundary::Row(row) => self.workbook.sheets[idx].row_height(row) != resize.initial_size,
+            };
+            if changed {
+                self.push_undo(resize.snapshot);
+            }
+        }
         if self.dragging {
             self.dragging = false;
             if self.session.selection().is_none() && !self.session.extend_mode {
@@ -319,6 +374,23 @@ impl App {
             if let Some(action) = self.context_menu.handle_mouse_click(x, y) {
                 self.run_context_action(host, action);
             }
+            return;
+        }
+
+        let idx = self.active_index();
+        if let Some(boundary) = self.view.hit_test_resize_boundary(&self.workbook.sheets[idx], x, y) {
+            self.commit_edit();
+            let snapshot = self.snapshot();
+            let initial_size = match boundary {
+                ResizeBoundary::Column(col) => self.workbook.sheets[idx].col_width(col),
+                ResizeBoundary::Row(row) => self.workbook.sheets[idx].row_height(row),
+            };
+            let start_position = match boundary {
+                ResizeBoundary::Column(_) => x,
+                ResizeBoundary::Row(_) => y,
+            };
+            self.mouse_resize = Some(MouseResize { boundary, start_position, initial_size, snapshot });
+            self.dragging = false;
             return;
         }
 
@@ -358,6 +430,11 @@ impl App {
         }
         if key == Key::Escape && self.context_menu.is_visible {
             self.context_menu.close();
+            return;
+        }
+        if key == Key::Enter && mods.ctrl && self.prompt.is_none() {
+            self.commit_edit();
+            self.handoff_turn();
             return;
         }
         if self.session.edit_buffer.is_some() {
@@ -400,7 +477,7 @@ impl App {
             Key::Delete => self.session.delete_forward(),
             Key::Enter => {
                 if prompting {
-                    self.submit_prompt();
+                    self.submit_prompt(host);
                 } else {
                     self.commit_edit();
                 }
@@ -772,6 +849,81 @@ impl App {
         }
     }
 
+    fn copy_selection_as_layer(&mut self, host: &mut dyn Host) {
+        if self.session.edit_buffer.is_some() {
+            self.commit_edit();
+        }
+        let index = self.active_index();
+        let sheet = &self.workbook.sheets[index];
+        let range = self.session.selected_range();
+        let changes = sheet
+            .cells
+            .iter()
+            .filter(|(coord, _)| {
+                (range.tl.col..=range.br.col).contains(&coord.col)
+                    && (range.tl.row..=range.br.row).contains(&coord.row)
+            })
+            .map(|(coord, cell)| (*coord, Some(cell.clone())))
+            .collect::<Vec<_>>();
+        if changes.is_empty() {
+            self.session.status_message =
+                String::from("No populated cells in the selection to export");
+            return;
+        }
+
+        let layer = ZLayer::new(
+            self.workbook.next_layer_address(),
+            sheet.id.clone(),
+            changes,
+        );
+        match serialize_layer_batch(&layer) {
+            Ok(text) => {
+                host.clipboard_set(&text);
+                self.session.status_message = format!(
+                    "Copied {} cells from {} as layer {}:{}",
+                    layer.content.len(),
+                    layer.sheet_id,
+                    layer.address.turn,
+                    layer.address.index
+                );
+            }
+            Err(error) => {
+                self.session.status_message = format!("Could not export Z-layer: {}", error);
+            }
+        }
+    }
+
+    fn import_pasted_layers(&mut self, host: &mut dyn Host) {
+        if self.session.edit_buffer.is_some() {
+            self.commit_edit();
+        }
+        let Some(text) = host.clipboard_get() else {
+            self.session.status_message = String::from("Import failed: clipboard is empty");
+            return;
+        };
+        let layers = match deserialize_layer_batch(text.as_bytes()) {
+            Ok(layers) => layers,
+            Err(error) => {
+                self.session.status_message = format!("Import failed: {:?}", error);
+                return;
+            }
+        };
+
+        let mut workbook = self.workbook.clone();
+        for layer in &layers {
+            if let Err(error) = workbook.stage_layer(layer.clone()) {
+                self.session.status_message = format!("Import failed: {}", error);
+                return;
+            }
+        }
+        self.workbook = workbook;
+        self.session.is_dirty = true;
+        self.session.status_message = format!(
+            "Staged {} pasted layer(s) for review; none auto-accepted",
+            layers.len()
+        );
+    }
+
     // ---- prompts ------------------------------------------------------------------
 
     fn open_prompt(&mut self, prompt: Prompt) {
@@ -789,6 +941,8 @@ impl App {
             Prompt::RowHeight => {
                 ("Row height: ", Some(format!("{}", self.workbook.sheets[idx].row_height(cursor.row))))
             }
+            Prompt::FileImportCell => ("Import file as cell (path): ", None),
+            Prompt::FileExportCell => ("Export cell to file (path): ", None),
         };
         self.session.begin_prompt(label);
         if let Some(text) = prefill {
@@ -803,7 +957,7 @@ impl App {
         self.session.cancel_editing();
     }
 
-    fn submit_prompt(&mut self) {
+    fn submit_prompt(&mut self, host: &mut dyn Host) {
         let answer = self.session.end_prompt().unwrap_or_default();
         let answer = answer.trim();
         let Some(prompt) = self.prompt.take() else { return };
@@ -813,7 +967,57 @@ impl App {
             Prompt::GoTo => self.go_to(answer),
             Prompt::ColumnWidth => self.set_size(true, answer),
             Prompt::RowHeight => self.set_size(false, answer),
+            Prompt::FileImportCell => self.import_file_as_cell(host, answer),
+            Prompt::FileExportCell => self.export_cell_as_file(host, answer),
         }
+    }
+
+    fn import_file_as_cell(&mut self, host: &mut dyn Host, path: &str) {
+        if path.is_empty() {
+            self.session.status_message = String::from("Import cancelled: enter a file path");
+            return;
+        }
+        let Some(bytes) = host.read_file(path) else {
+            self.session.status_message = format!("Import failed: could not read {}", path);
+            return;
+        };
+        let name = path.rsplit(|ch| ch == '/' || ch == '\\').next().unwrap_or(path);
+        let name = if name.is_empty() { "imported.bin" } else { name };
+        let coord = self.session.cursor;
+        match self.edit_sheet(|sheet| {
+            sheet.set_cell(Cell::blob(coord, name, bytes).with_asset(true));
+            Ok(())
+        }) {
+            Ok(()) => self.session.status_message = format!("Imported {} into {}", path, coord.to_a1()),
+            Err(error) => self.session.status_message = format!("Import failed: {}", error),
+        }
+    }
+
+    fn export_cell_as_file(&mut self, host: &mut dyn Host, path: &str) {
+        if path.is_empty() {
+            self.session.status_message = String::from("Export cancelled: enter a file path");
+            return;
+        }
+        let idx = self.active_index();
+        let Some(cell) = self.workbook.sheets[idx].get_cell(self.session.cursor) else {
+            self.session.status_message = format!("Export failed: {} is empty", self.session.cursor.to_a1());
+            return;
+        };
+        let bytes = match &cell.value {
+            CellValue::Empty => Vec::new(),
+            CellValue::Number(number) => format!("{}", number).into_bytes(),
+            CellValue::Text(text) | CellValue::Error(text) => text.as_bytes().to_vec(),
+            CellValue::Boolean(value) => {
+                if *value { b"true".to_vec() } else { b"false".to_vec() }
+            }
+            CellValue::Formula { expr, .. } => expr.as_bytes().to_vec(),
+            CellValue::Basic { source } => source.as_bytes().to_vec(),
+            CellValue::Blob { bytes } => bytes.clone(),
+        };
+        self.session.status_message = match host.write_file(path, &bytes) {
+            Ok(()) => format!("Exported {} to {}", self.session.cursor.to_a1(), path),
+            Err(error) => format!("Export failed: {}", error),
+        };
     }
 
     fn find_next_or_ask(&mut self) {
@@ -1113,6 +1317,18 @@ impl App {
             // Workbook
             MenuAction::FileSave => self.file_save(host),
             MenuAction::FileReload => self.file_reload(host),
+            MenuAction::FileImportCell => self.open_prompt(Prompt::FileImportCell),
+            MenuAction::FileExportCell => self.open_prompt(Prompt::FileExportCell),
+            MenuAction::ReviewNext => self.review_next_layer(),
+            MenuAction::ReviewAcceptNext => self.accept_next_layer(),
+            MenuAction::ReviewKeepNext => self.keep_next_layer_as_note(),
+            MenuAction::ReviewRejectNext => self.reject_next_layer(),
+            MenuAction::ExchangeCopySelection => self.copy_selection_as_layer(host),
+            MenuAction::ExchangeImportClipboard => self.import_pasted_layers(host),
+            MenuAction::MergeCheckpoint => self.create_checkpoint(),
+            MenuAction::MergeLockIn => self.lock_in(),
+            MenuAction::ToggleAcceptAlwaysCurrentSheet => self.toggle_accept_always_current_sheet(),
+            MenuAction::HandoffTurn => self.handoff_turn(),
             MenuAction::FileInspect => {
                 let cells: usize = self.workbook.sheets.iter().map(|s| s.cells.len()).sum();
                 self.session.status_message = format!(
@@ -1145,6 +1361,119 @@ impl App {
             }
             MenuAction::Quit => host.request_quit(),
         }
+    }
+
+    fn review_next_layer(&mut self) {
+        let Some(layer) = self.workbook.pending_layers.first() else {
+            self.session.status_message = String::from("No pending layers to review");
+            return;
+        };
+        let active_z = self.workbook.manifest.active_sequence.len() as u32;
+        let before = self.workbook.sheet_at_z(&layer.sheet_id, active_z);
+        let changes = layer.content.iter().take(5).map(|(coord, incoming)| {
+            let old = before.as_ref().and_then(|sheet| sheet.get_cell(*coord));
+            format!(
+                "{}: {} -> {}",
+                coord.to_a1(),
+                cell_summary(old),
+                cell_summary(incoming.as_ref())
+            )
+        }).collect::<Vec<_>>().join(", ");
+        let extra = layer.content.len().saturating_sub(5);
+        let suffix = if extra == 0 { String::new() } else { format!(" (+{} more)", extra) };
+        self.session.status_message = format!(
+            "Review turn {} layer {} on {}: {}{}",
+            layer.address.turn, layer.address.index, layer.sheet_id, changes, suffix
+        );
+    }
+
+    fn accept_next_layer(&mut self) {
+        let Some(address) = self.workbook.pending_layers.first().map(|layer| layer.address.clone()) else {
+            self.session.status_message = String::from("No pending layers to accept");
+            return;
+        };
+        match self.workbook.accept_pending(&address) {
+            Ok(z) => {
+                self.session.is_dirty = true;
+                self.session.status_message = format!("Accepted layer at active Z={}", z);
+            }
+            Err(error) => self.session.status_message = format!("Could not accept layer: {}", error),
+        }
+    }
+
+    fn keep_next_layer_as_note(&mut self) {
+        let Some(address) = self.workbook.pending_layers.first().map(|layer| layer.address.clone()) else {
+            self.session.status_message = String::from("No pending layers to keep");
+            return;
+        };
+        if self.workbook.keep_pending_as_note(&address) {
+            self.session.is_dirty = true;
+            self.session.status_message = String::from("Kept pending layer as an unhashed note");
+        } else {
+            self.session.status_message = String::from("Could not keep pending layer");
+        }
+    }
+
+    fn reject_next_layer(&mut self) {
+        let Some(address) = self.workbook.pending_layers.first().map(|layer| layer.address.clone()) else {
+            self.session.status_message = String::from("No pending layers to reject");
+            return;
+        };
+        if self.workbook.reject_pending(&address) {
+            self.session.is_dirty = true;
+            self.session.status_message = String::from("Rejected and discarded pending layer; save to persist");
+        } else {
+            self.session.status_message = String::from("Could not reject pending layer");
+        }
+    }
+
+    fn toggle_accept_always_current_sheet(&mut self) {
+        let idx = self.active_index();
+        let sheet_id = self.workbook.sheets[idx].id.clone();
+        let enabled = self.workbook.toggle_accept_always_for_sheet(&sheet_id);
+        self.session.is_dirty = true;
+        self.session.status_message = if enabled {
+            format!("Accept-always enabled for sheet {}", sheet_id)
+        } else {
+            format!("Accept-always disabled for sheet {}", sheet_id)
+        };
+    }
+
+    fn handoff_turn(&mut self) {
+        self.session.status_message = match self.workbook.handoff_turn() {
+            Ok(()) => {
+                self.session.is_dirty = true;
+                let owner = match self.workbook.settings.turn_owner {
+                    crate::zlayer::TurnOwner::Human => "human",
+                    crate::zlayer::TurnOwner::Assistant => "assistant",
+                };
+                format!("Turn {} handed to {}", self.workbook.settings.turn_id, owner)
+            }
+            Err(error) => format!("Turn handoff failed: {}", error),
+        };
+    }
+
+    fn create_checkpoint(&mut self) {
+        self.session.status_message = match self.workbook.create_checkpoint() {
+            Ok(active_z) => {
+                self.session.is_dirty = true;
+                format!("Checkpoint stored at active Z={}; accepted history retained", active_z)
+            }
+            Err(error) => format!("Checkpoint failed: {}", error),
+        };
+    }
+
+    fn lock_in(&mut self) {
+        self.session.status_message = match self.workbook.lock_in() {
+            Err(error) => format!("Lock-in blocked: {}", error),
+            Ok(z) => {
+                self.session.is_dirty = true;
+                format!(
+                    "Locked in Z={} as the new base; prior layers remain archived for browsing",
+                    z
+                )
+            }
+        };
     }
 
     fn file_save(&mut self, host: &mut dyn Host) {
@@ -1198,7 +1527,7 @@ impl App {
                 let snippet = body
                     .lines()
                     .map(str::trim)
-                    .find(|l| !l.is_empty())
+                    .find(|line| !line.is_empty() && crate::doc::parse_heading_line(line).is_none())
                     .unwrap_or("");
                 self.session.status_message = if snippet.is_empty() {
                     format!("Doc: {}", label)
@@ -1252,6 +1581,25 @@ impl App {
 /// The storage reader is lenient: it turns empty input, plain text, HTML or
 /// JSON into an empty workbook rather than an error. Opening the wrong file
 /// and pressing Save would then silently replace it, so insist on the root tag first.
+fn cell_summary(cell: Option<&Cell>) -> String {
+    match cell.map(|cell| &cell.value) {
+        None | Some(CellValue::Empty) => String::from("(empty)"),
+        Some(CellValue::Number(value)) => format!("{}", value),
+        Some(CellValue::Text(value)) => {
+            let mut value = value.chars().take(24).collect::<String>();
+            if value.chars().count() == 24 {
+                value.push_str("...");
+            }
+            format!("\"{}\"", value)
+        }
+        Some(CellValue::Boolean(value)) => format!("{}", value),
+        Some(CellValue::Formula { expr, .. }) => format!("formula {}", expr),
+        Some(CellValue::Basic { source }) => format!("BASIC ({} bytes)", source.len()),
+        Some(CellValue::Blob { bytes }) => format!("blob ({} bytes)", bytes.len()),
+        Some(CellValue::Error(error)) => format!("error {}", error),
+    }
+}
+
 fn parse_workbook(bytes: &[u8]) -> Result<Workbook, String> {
     const ROOT: &[u8] = b"<workbook";
     if !bytes.windows(ROOT.len()).any(|w| w == ROOT) {

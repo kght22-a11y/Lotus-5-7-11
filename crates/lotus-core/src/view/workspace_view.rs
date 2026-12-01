@@ -26,6 +26,12 @@ pub struct VectorWorkspaceView {
     pub scroll_row: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeBoundary {
+    Column(u32),
+    Row(u32),
+}
+
 impl Default for VectorWorkspaceView {
     fn default() -> Self {
         Self {
@@ -163,6 +169,40 @@ impl VectorWorkspaceView {
             (Some(c), Some(r)) => Some(Coord::new(c, r)),
             _ => None,
         }
+    }
+
+    /// Find a column or row boundary in its header, allowing a small mouse target.
+    pub fn hit_test_resize_boundary(&self, sheet: &Sheet, screen_x: f32, screen_y: f32) -> Option<ResizeBoundary> {
+        const TOLERANCE: f32 = 4.0;
+        let grid_y0 = self.control_panel_height + self.header_row_height;
+
+        if screen_y >= self.control_panel_height && screen_y <= grid_y0 {
+            let mut boundary_x = self.header_col_width;
+            for col in self.scroll_col..self.scroll_col.saturating_add(1000) {
+                boundary_x += sheet.col_width(col);
+                if (screen_x - boundary_x).abs() <= TOLERANCE {
+                    return Some(ResizeBoundary::Column(col));
+                }
+                if boundary_x > screen_x + TOLERANCE {
+                    break;
+                }
+            }
+        }
+
+        if screen_x >= 0.0 && screen_x <= self.header_col_width && screen_y >= grid_y0 {
+            let mut boundary_y = grid_y0;
+            for row in self.scroll_row..self.scroll_row.saturating_add(1000) {
+                boundary_y += sheet.row_height(row);
+                if (screen_y - boundary_y).abs() <= TOLERANCE {
+                    return Some(ResizeBoundary::Row(row));
+                }
+                if boundary_y > screen_y + TOLERANCE {
+                    break;
+                }
+            }
+        }
+
+        None
     }
 
     /// Renders the complete sovereign workspace scene onto the provided bitmap and vector buffer.
@@ -484,6 +524,17 @@ mod tests {
         assert_eq!(view.hit_test_cell(&sheet, 60.0, 80.0), Some(Coord::new(0, 0)));
         assert_eq!(view.hit_test_cell(&sheet, 160.0, 110.0), Some(Coord::new(1, 1)));
         assert_eq!(view.hit_test_cell(&sheet, 10.0, 10.0), None); // In control panel / headers
+    }
+
+    #[test]
+    fn resize_boundaries_are_detected_only_in_their_headers() {
+        let sheet = Sheet::new("s1", "Main");
+        let view = VectorWorkspaceView::new();
+
+        assert_eq!(view.hit_test_resize_boundary(&sheet, 148.0, 60.0), Some(ResizeBoundary::Column(0)));
+        assert_eq!(view.hit_test_resize_boundary(&sheet, 20.0, 100.0), Some(ResizeBoundary::Row(0)));
+        assert_eq!(view.hit_test_resize_boundary(&sheet, 150.0, 100.0), None);
+        assert_eq!(view.hit_test_resize_boundary(&sheet, 20.0, 60.0), None);
     }
 
     #[test]

@@ -54,6 +54,194 @@ fn loads_the_requested_file_through_the_host() {
 }
 
 #[test]
+fn ctrl_enter_commits_edit_hands_off_turn_and_persists_settings() {
+    let (mut app, mut host) = new_app();
+    type_str(&mut app, &mut host, "12");
+    app.handle_event(
+        &mut host,
+        Event::Key {
+            key: Key::Enter,
+            mods: Mods::CTRL,
+        },
+    );
+
+    assert!(is_number(value_at(&app, 0, 0), 12.0));
+    assert_eq!(app.workbook.settings.turn_owner, crate::zlayer::TurnOwner::Assistant);
+    assert_eq!(app.workbook.settings.turn_id, 1);
+    assert_eq!(
+        app.workbook.next_layer_address(),
+        crate::zlayer::LayerAddress::new(1, 0)
+    );
+
+    ctrl(&mut app, &mut host, 's');
+    let saved = host.files.get("demo.lotus").expect("save should persist settings");
+    let restored = deserialize_workbook(saved).unwrap();
+    assert_eq!(restored.settings.turn_owner, crate::zlayer::TurnOwner::Assistant);
+    assert_eq!(restored.settings.turn_id, 1);
+
+    app.handle_event(
+        &mut host,
+        Event::Key {
+            key: Key::Enter,
+            mods: Mods::CTRL,
+        },
+    );
+    assert_eq!(app.workbook.settings.turn_owner, crate::zlayer::TurnOwner::Human);
+    assert_eq!(app.workbook.settings.turn_id, 2);
+}
+
+#[test]
+fn review_commands_preview_and_accept_only_the_pending_layer() {
+    let (mut app, mut host) = new_app();
+    let address = crate::zlayer::LayerAddress::new(0, 0);
+    app.workbook.stage_layer(crate::zlayer::ZLayer::new(
+        address,
+        "main",
+        vec![(Coord::new(0, 0), Some(Cell::number(Coord::new(0, 0), 42.0)))],
+    )).unwrap();
+
+    app.execute(&mut host, MenuAction::ReviewNext);
+    assert!(app.status().contains("A1: 8000 -> 42"));
+    assert!(is_number(value_at(&app, 0, 0), 8000.0), "preview must not apply the layer");
+
+    app.execute(&mut host, MenuAction::ReviewAcceptNext);
+    assert_eq!(app.workbook.pending_layers.len(), 0);
+    assert_eq!(app.workbook.manifest.active_sequence.len(), 1);
+    assert_eq!(
+        app.workbook.sheet_at_z("main", 1).unwrap().get_cell(Coord::new(0, 0)).unwrap().value,
+        CellValue::Number(42.0)
+    );
+    assert!(app.workbook.merkle_chain.nodes.is_empty(), "review must not use the insecure placeholder chain");
+}
+
+#[test]
+fn checkpoint_menu_action_preserves_active_history() {
+    let (mut app, mut host) = new_app();
+    app.workbook
+        .record_history_layer(
+            "main",
+            vec![(Coord::new(0, 0), Some(Cell::number(Coord::new(0, 0), 42.0)))],
+        )
+        .unwrap();
+
+    app.execute(&mut host, MenuAction::MergeCheckpoint);
+
+    assert_eq!(app.workbook.manifest.active_sequence.len(), 1);
+    assert_eq!(app.workbook.history["main"].max_z, 1);
+    assert_eq!(app.workbook.checkpoints.len(), 1);
+    assert!(app.status().contains("accepted history retained"));
+    ctrl(&mut app, &mut host, 's');
+    let restored = deserialize_workbook(host.files.get("demo.lotus").unwrap()).unwrap();
+    assert_eq!(restored.checkpoints, app.workbook.checkpoints);
+}
+
+#[test]
+fn lock_in_preserves_prior_layers_for_browsing_and_blocks_pending_layers() {
+    let (mut blocked_app, mut host) = new_app();
+    blocked_app.workbook
+        .stage_layer(crate::zlayer::ZLayer::new(
+            crate::zlayer::LayerAddress::new(2, 0),
+            "main",
+            vec![(Coord::new(0, 0), Some(Cell::number(Coord::new(0, 0), 55.0)))],
+        ))
+        .unwrap();
+    blocked_app.execute(&mut host, MenuAction::MergeLockIn);
+    assert!(blocked_app.status().contains("Review or discard pending layers"));
+    assert_eq!(blocked_app.workbook.pending_layers.len(), 1);
+
+    let (mut app, mut host) = new_app();
+    app.workbook
+        .record_history_layer(
+            "main",
+            vec![(Coord::new(0, 0), Some(Cell::number(Coord::new(0, 0), 42.0)))],
+        )
+        .unwrap();
+    app.execute(&mut host, MenuAction::MergeLockIn);
+
+    assert!(app.status().contains("new base"));
+    assert_eq!(app.workbook.sheets[0].get_cell(Coord::new(0, 0)).unwrap().value, CellValue::Number(42.0));
+    assert_eq!(app.workbook.manifest.active_sequence.len(), 0);
+    assert_eq!(app.workbook.manifest.layers[0].status, crate::zlayer::LayerStatus::LockedIn);
+    assert_eq!(app.workbook.next_layer_address(), crate::zlayer::LayerAddress::new(0, 1));
+    assert!(app.workbook.sheet_at_z("main", 1).is_none());
+    assert_eq!(
+        app.workbook
+            .sheet_at_locked_in_z(0, "main", 1)
+            .unwrap()
+            .get_cell(Coord::new(0, 0))
+            .unwrap()
+            .value,
+        CellValue::Number(42.0)
+    );
+
+    ctrl(&mut app, &mut host, 's');
+    let restored = deserialize_workbook(host.files.get("demo.lotus").unwrap()).unwrap();
+    assert_eq!(restored, app.workbook);
+}
+
+#[test]
+fn manual_exchange_copies_selected_cells_as_a_paste_ready_layer() {
+    let (mut app, mut host) = new_app();
+    app.session.selection_anchor = Some(Coord::new(0, 0));
+    app.session.cursor = Coord::new(1, 0);
+
+    app.execute(&mut host, MenuAction::ExchangeCopySelection);
+
+    let text = host.clipboard.as_deref().expect("export should fill clipboard");
+    let layers = deserialize_layer_batch(text.as_bytes()).expect("export should parse as a batch");
+    assert_eq!(layers.len(), 1);
+    assert_eq!(layers[0].sheet_id, "main");
+    assert_eq!(layers[0].address, crate::zlayer::LayerAddress::new(0, 0));
+    assert_eq!(layers[0].content.len(), 2);
+    assert!(text.contains("<pending>"));
+}
+
+#[test]
+fn manual_exchange_import_always_stages_pending_even_with_accept_always_enabled() {
+    let (mut app, mut host) = new_app();
+    app.workbook.toggle_accept_always_for_sheet("main");
+    let layer = crate::zlayer::ZLayer::new(
+        crate::zlayer::LayerAddress::new(7, 3),
+        "main",
+        vec![(Coord::new(0, 0), Some(Cell::number(Coord::new(0, 0), 99.0)))],
+    );
+    host.clipboard = Some(serialize_layer_batch(&layer).unwrap());
+
+    app.execute(&mut host, MenuAction::ExchangeImportClipboard);
+
+    assert_eq!(app.workbook.pending_layers, vec![layer]);
+    assert_eq!(app.workbook.manifest.active_sequence.len(), 0);
+    assert_eq!(app.workbook.settings.accept_always_sheets, vec!["main"]);
+    assert!(is_number(value_at(&app, 0, 0), 8000.0));
+    assert!(app.status().contains("none auto-accepted"));
+}
+
+#[test]
+fn failed_manual_exchange_import_does_not_partially_stage_layers() {
+    let (mut app, mut host) = new_app();
+    let valid_layer = crate::zlayer::ZLayer::new(
+        crate::zlayer::LayerAddress::new(3, 0),
+        "main",
+        vec![(Coord::new(0, 0), Some(Cell::number(Coord::new(0, 0), 1.0)))],
+    );
+    let invalid_layer = crate::zlayer::ZLayer::new(
+        crate::zlayer::LayerAddress::new(3, 1),
+        "missing",
+        vec![(Coord::new(1, 0), Some(Cell::number(Coord::new(1, 0), 2.0)))],
+    );
+    let mut batch = Workbook::new("multi", "Multi").with_sheet(Sheet::new("main", "Main"));
+    batch.stage_layer(valid_layer).unwrap();
+    batch.sheets.push(Sheet::new("missing", "Missing"));
+    batch.stage_layer(invalid_layer).unwrap();
+    host.clipboard = Some(String::from_utf8(serialize_workbook(&batch)).unwrap());
+
+    app.execute(&mut host, MenuAction::ExchangeImportClipboard);
+
+    assert!(app.workbook.pending_layers.is_empty());
+    assert!(app.status().starts_with("Import failed"));
+}
+
+#[test]
 fn an_unparseable_file_is_never_overwritten() {
     let mut host = MemoryHost::new();
     host.files.insert("bad.lotus".into(), b"this is not a workbook".to_vec());
@@ -135,6 +323,32 @@ fn left_click_selects_the_cell_under_the_pointer() {
         Event::PointerDown { x: (r.min_x + r.max_x) / 2.0, y: (r.min_y + r.max_y) / 2.0, button: PointerButton::Left },
     );
     assert_eq!(app.session.cursor, Coord::new(1, 1));
+}
+
+#[test]
+fn dragging_a_column_header_boundary_resizes_the_column() {
+    let (mut app, mut host) = new_app();
+    let cursor = app.session.cursor;
+
+    app.handle_event(&mut host, Event::PointerDown { x: 150.0, y: 60.0, button: PointerButton::Left });
+    app.handle_event(&mut host, Event::PointerMove { x: 175.0, y: 60.0, left_down: true });
+    app.handle_event(&mut host, Event::PointerUp { x: 175.0, y: 60.0, button: PointerButton::Left });
+
+    assert_eq!(app.workbook.sheets[0].col_width(0), 125.0);
+    assert_eq!(app.session.cursor, cursor, "resizing does not change the selected cell");
+    ctrl(&mut app, &mut host, 'z');
+    assert_eq!(app.workbook.sheets[0].col_width(0), 100.0, "the resize is one undoable edit");
+}
+
+#[test]
+fn dragging_a_row_header_boundary_resizes_the_row() {
+    let (mut app, mut host) = new_app();
+
+    app.handle_event(&mut host, Event::PointerDown { x: 20.0, y: 96.0, button: PointerButton::Left });
+    app.handle_event(&mut host, Event::PointerMove { x: 20.0, y: 108.0, left_down: true });
+    app.handle_event(&mut host, Event::PointerUp { x: 20.0, y: 108.0, button: PointerButton::Left });
+
+    assert_eq!(app.workbook.sheets[0].row_height(0), 36.0);
 }
 
 // ---- clipboard ---------------------------------------------------------------
@@ -284,6 +498,55 @@ fn recalculate_and_inspect_report_in_the_status_line() {
 
     app.execute(&mut host, MenuAction::FileInspect);
     assert!(app.status().contains("1 sheets"), "{}", app.status());
+}
+
+#[test]
+fn file_menu_imports_raw_bytes_into_the_current_cell_and_can_undo() {
+    let (mut app, mut host) = new_app();
+    host.files.insert("assets\\shape.bin".into(), vec![0, 0xff, b'<', b'/', b'c', b'e', b'l', b'l', 0]);
+
+    app.execute(&mut host, MenuAction::FileImportCell);
+    type_str(&mut app, &mut host, "assets\\shape.bin");
+    press(&mut app, &mut host, Key::Enter);
+
+    let imported = app.workbook.sheets[0].get_cell(Coord::new(0, 0)).unwrap();
+    assert_eq!(imported.name.as_deref(), Some("shape.bin"));
+    assert!(imported.is_asset);
+    assert_eq!(imported.value, CellValue::Blob { bytes: vec![0, 0xff, b'<', b'/', b'c', b'e', b'l', b'l', 0] });
+    assert!(app.status().contains("Imported assets\\shape.bin"));
+
+    ctrl(&mut app, &mut host, 'z');
+    assert!(is_number(value_at(&app, 0, 0), 8000.0), "undo restores the replaced cell");
+}
+
+#[test]
+fn file_menu_exports_the_current_cell_content() {
+    let (mut app, mut host) = new_app();
+    app.workbook.sheets[0].set_cell(Cell::blob(Coord::new(0, 0), "payload.bin", vec![0, 0xff, 1]));
+
+    app.execute(&mut host, MenuAction::FileExportCell);
+    type_str(&mut app, &mut host, "out\\payload.bin");
+    press(&mut app, &mut host, Key::Enter);
+
+    assert_eq!(host.files.get("out\\payload.bin"), Some(&vec![0, 0xff, 1]));
+    assert!(app.status().contains("Exported A1"));
+}
+
+#[test]
+fn file_menu_reports_import_and_export_errors_without_silent_success() {
+    let (mut app, mut host) = new_app();
+    app.execute(&mut host, MenuAction::FileImportCell);
+    type_str(&mut app, &mut host, "missing.bin");
+    press(&mut app, &mut host, Key::Enter);
+    assert!(app.status().contains("Import failed: could not read missing.bin"));
+
+    app.workbook.sheets[0].set_cell(Cell::text(Coord::new(0, 0), "content"));
+    host.fail_writes = true;
+    app.execute(&mut host, MenuAction::FileExportCell);
+    type_str(&mut app, &mut host, "out.txt");
+    press(&mut app, &mut host, Key::Enter);
+    assert!(app.status().contains("Export failed: disk full"));
+    assert!(!host.files.contains_key("out.txt"));
 }
 
 // ---- shell contract ------------------------------------------------------------
@@ -1111,12 +1374,12 @@ fn enter_opens_linked_document_preview_while_f2_still_edits() {
     wb.documents.push(crate::doc::Document::new(
         "briefing",
         "Briefing",
-        "# Inputs\nRevenue base is {{A1}}.",
+        "# Inputs\nRevenue base is {{cell:A1}}.",
     ));
 
     let mut host = MemoryHost::new();
     let bytes = crate::storage::serialize_workbook(&wb);
-    host.write_file("nav.lotus", &bytes);
+    host.write_file("nav.lotus", &bytes).expect("write preview fixture");
     let mut app = App::new(&mut host, 800, 600, Some("nav.lotus".into()));
 
     press(&mut app, &mut host, Key::Enter);

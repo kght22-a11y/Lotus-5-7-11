@@ -1,22 +1,31 @@
 //! Manifest system for tracking Z-layer status and provenance.
 extern crate alloc;
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use crate::zlayer::{LayerAddress, LayerStatus};
 
 /// Manifest tracking the status of all Z-layers in a workbook
 #[derive(Debug, Clone, PartialEq)]
 pub struct Manifest {
-    /// List of all layers with their current status 
+    /// Ordered disposition records for layers that are pending, accepted, or kept as notes.
     pub layers: Vec<ManifestEntry>,
-    /// Current turn indicator (who's allowed to make changes)
-    pub current_turn: u32,
+    /// Accepted state layers, in workbook-wide composition order.
+    pub active_sequence: Vec<ActiveLayer>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveLayer {
+    pub address: LayerAddress,
+    pub sheet_id: String,
+    /// The layer's position in this sheet's HistoryEngine.
+    pub local_z: u32,
 }
 
 /// Entry in the manifest tracking a single Z-layer's status
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManifestEntry {
     pub address: LayerAddress,
+    pub sheet_id: String,
     pub status: LayerStatus,
     /// Timestamp or version information for ordering
     pub timestamp: u64,
@@ -26,18 +35,40 @@ impl Manifest {
     pub fn new() -> Self {
         Self { 
             layers: Vec::new(),
-            current_turn: 0, // Human starts with turn
+            active_sequence: Vec::new(),
         }
     }
 
     /// Add a new layer to the manifest  
-    pub fn add_layer(&mut self, address: LayerAddress, timestamp: u64) {
+    pub fn add_layer(&mut self, address: LayerAddress, sheet_id: impl Into<String>, timestamp: u64) {
         let entry = ManifestEntry {
             address,
+            sheet_id: sheet_id.into(),
             status: LayerStatus::Pending,
             timestamp,
         };
         self.layers.push(entry);
+    }
+
+    pub fn add_accepted_layer(
+        &mut self,
+        address: LayerAddress,
+        sheet_id: impl Into<String>,
+        local_z: u32,
+        timestamp: u64,
+    ) {
+        let sheet_id = sheet_id.into();
+        self.layers.push(ManifestEntry {
+            address: address.clone(),
+            sheet_id: sheet_id.clone(),
+            status: LayerStatus::Accepted,
+            timestamp,
+        });
+        self.active_sequence.push(ActiveLayer {
+            address,
+            sheet_id,
+            local_z,
+        });
     }
 
     /// Update the status of a specific layer
@@ -58,22 +89,33 @@ impl Manifest {
             .map(|entry| entry.status)
     }
 
-    /// Mark all pending layers from current turn as accepted
-    pub fn accept_all_pending_from_turn(&mut self, turn: u32) {
-        for entry in &mut self.layers {
-            if entry.address.turn == turn && entry.status == LayerStatus::Pending {
-                entry.status = LayerStatus::Accepted;
-            }
-        }
+    pub fn remove_layer(&mut self, address: &LayerAddress) -> bool {
+        let Some(index) = self.layers.iter().position(|entry| entry.address == *address) else {
+            return false;
+        };
+        self.layers.remove(index);
+        true
     }
 
-    /// Mark all pending layers from current turn as rejected
-    pub fn reject_all_pending_from_turn(&mut self, turn: u32) {
-        for entry in &mut self.layers {
-            if entry.address.turn == turn && entry.status == LayerStatus::Pending {
-                entry.status = LayerStatus::Rejected;
-            }
-        }
+    pub fn set_timestamp(&mut self, address: &LayerAddress, timestamp: u64) -> bool {
+        let Some(entry) = self.layers.iter_mut().find(|entry| entry.address == *address) else {
+            return false;
+        };
+        entry.timestamp = timestamp;
+        true
+    }
+
+    pub fn sort_by_timestamp(&mut self) {
+        self.layers.sort_by_key(|entry| entry.timestamp);
+    }
+
+    pub fn next_index_for_turn(&self, turn: u32) -> u32 {
+        self.layers
+            .iter()
+            .filter(|entry| entry.address.turn == turn)
+            .map(|entry| entry.address.index)
+            .max()
+            .map_or(0, |index| index.saturating_add(1))
     }
 
     /// Get all pending layers
@@ -83,10 +125,8 @@ impl Manifest {
             .collect()
     }
 
-    /// Check if there are any pending layers from current turn  
-    pub fn has_pending_from_turn(&self, turn: u32) -> bool {
-        self.layers.iter()
-            .any(|entry| entry.address.turn == turn && entry.status == LayerStatus::Pending)
+    pub fn has_pending(&self) -> bool {
+        self.layers.iter().any(|entry| entry.status == LayerStatus::Pending)
     }
 }
 
@@ -97,15 +137,15 @@ mod tests {
     #[test]
     fn test_manifest_creation() {
         let manifest = Manifest::new();
-        assert_eq!(manifest.current_turn, 0);
         assert_eq!(manifest.layers.len(), 0);
+        assert!(manifest.active_sequence.is_empty());
     }
 
     #[test]
     fn test_add_layer() {
         let mut manifest = Manifest::new();
         let address = LayerAddress::new(1, 0);
-        manifest.add_layer(address.clone(), 100);
+        manifest.add_layer(address.clone(), "main", 100);
         
         assert_eq!(manifest.layers.len(), 1);
         assert_eq!(manifest.layers[0].address, address);
@@ -116,23 +156,21 @@ mod tests {
     fn test_update_status() {
         let mut manifest = Manifest::new();
         let address = LayerAddress::new(1, 0);
-        manifest.add_layer(address.clone(), 100);
+        manifest.add_layer(address.clone(), "main", 100);
         
         assert!(manifest.update_status(&address, LayerStatus::Accepted));
         assert_eq!(manifest.get_status(&address), Some(LayerStatus::Accepted));
     }
 
     #[test]
-    fn test_accept_all_pending() {
+    fn accepted_layers_are_ordered_in_the_active_sequence() {
         let mut manifest = Manifest::new();
-        manifest.add_layer(LayerAddress::new(1, 0), 100);
-        manifest.add_layer(LayerAddress::new(1, 1), 101);
-        manifest.add_layer(LayerAddress::new(2, 0), 102);
-        
-        manifest.accept_all_pending_from_turn(1);
-        
-        assert_eq!(manifest.get_status(&LayerAddress::new(1, 0)), Some(LayerStatus::Accepted));
+        manifest.add_accepted_layer(LayerAddress::new(1, 0), "main", 1, 100);
+        manifest.add_accepted_layer(LayerAddress::new(1, 1), "data", 1, 101);
+
+        assert_eq!(manifest.active_sequence.len(), 2);
+        assert_eq!(manifest.active_sequence[0].address, LayerAddress::new(1, 0));
+        assert_eq!(manifest.active_sequence[1].address, LayerAddress::new(1, 1));
         assert_eq!(manifest.get_status(&LayerAddress::new(1, 1)), Some(LayerStatus::Accepted));
-        assert_eq!(manifest.get_status(&LayerAddress::new(2, 0)), Some(LayerStatus::Pending));
     }
 }

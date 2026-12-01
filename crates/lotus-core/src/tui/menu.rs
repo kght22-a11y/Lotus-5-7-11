@@ -13,6 +13,18 @@ pub enum MenuAction {
     FileSave,
     FileReload,
     FileInspect,
+    FileImportCell,
+    FileExportCell,
+    ReviewNext,
+    ReviewAcceptNext,
+    ReviewKeepNext,
+    ReviewRejectNext,
+    ExchangeCopySelection,
+    ExchangeImportClipboard,
+    MergeCheckpoint,
+    MergeLockIn,
+    ToggleAcceptAlwaysCurrentSheet,
+    HandoffTurn,
     BasicRun,
     RecalculateAll,
     TOCJump,
@@ -335,11 +347,29 @@ pub fn default_lotus_menu() -> Vec<MenuItem> {
             .with_submenus(vec![
                 MenuItem::new('S', "Save", "Save workbook changes to disk", MenuAction::FileSave),
                 MenuItem::new('R', "Retrieve", "Reload workbook from disk", MenuAction::FileReload),
+                MenuItem::new('M', "Import cell", "Read a file into the current cell as a binary asset", MenuAction::FileImportCell),
+                MenuItem::new('E', "Export cell", "Write the current cell's content to a file", MenuAction::FileExportCell),
                 MenuItem::new('I', "Inspect", "Inspect workbook structure and payloads", MenuAction::FileInspect),
+                MenuItem::new('G', "Merge down", "Checkpoint and merge workbook state", MenuAction::None)
+                    .with_submenus(vec![
+                        MenuItem::new('C', "Checkpoint", "Store a current-state snapshot and retain history", MenuAction::MergeCheckpoint),
+                        MenuItem::new('L', "Lock-in", "Fold current state into a new base and retain prior layers for browsing", MenuAction::MergeLockIn),
+                    ]),
             ]),
         MenuItem::new('B', "Basic", "Embedded Modern BASIC script operations", MenuAction::None)
             .with_submenus(vec![
                 MenuItem::new('R', "Run", "Execute embedded BASIC procedure in current sheet", MenuAction::BasicRun),
+            ]),
+        MenuItem::new('A', "AI", "Review external updates and manage turn ownership", MenuAction::None)
+            .with_submenus(vec![
+                MenuItem::new('C', "Copy selection as update", "Copy populated cells as a paste-ready Z-layer batch", MenuAction::ExchangeCopySelection),
+                MenuItem::new('P', "Import pasted update", "Stage clipboard Z-layer batches for review", MenuAction::ExchangeImportClipboard),
+                MenuItem::new('N', "Review next", "Preview the next pending layer", MenuAction::ReviewNext),
+                MenuItem::new('A', "Accept next", "Accept the next pending layer into workbook state", MenuAction::ReviewAcceptNext),
+                MenuItem::new('K', "Keep next as note", "Keep the next pending layer outside sheet state", MenuAction::ReviewKeepNext),
+                MenuItem::new('R', "Reject next", "Discard the next pending layer", MenuAction::ReviewRejectNext),
+                MenuItem::new('S', "Accept always this sheet", "Toggle automatic acceptance for the current sheet", MenuAction::ToggleAcceptAlwaysCurrentSheet),
+                MenuItem::new('H', "Hand off turn", "Switch turn ownership (Ctrl+Enter)", MenuAction::HandoffTurn),
             ]),
         MenuItem::new('T', "TOC", "Dynamic Table of Contents operations", MenuAction::None)
             .with_submenus(vec![

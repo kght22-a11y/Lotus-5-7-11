@@ -460,7 +460,23 @@ fn run_interactive_workspace(path: &str) -> io::Result<()> {
                         next_file_poll = Instant::now() + Duration::from_secs(10);
                     }
                 }
-                KeyCode::Enter => session.start_editing(&view_wb.sheets[active_sheet_idx]),
+                KeyCode::Enter => {
+                    let sheet_id = view_wb.sheets[active_sheet_idx].id.clone();
+                    match view_wb.resolve_document_preview(&sheet_id, session.cursor) {
+                        Some(Ok((label, body))) => {
+                            let snippet = body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                            session.status_message = if snippet.is_empty() {
+                                format!("Doc: {}", label)
+                            } else {
+                                format!("Doc {}: {}", label, snippet)
+                            };
+                        }
+                        Some(Err(target)) => {
+                            session.status_message = format!("Broken document link: {}", target);
+                        }
+                        None => session.start_editing(&view_wb.sheets[active_sheet_idx]),
+                    }
+                }
                 KeyCode::Left => move_workspace_cursor(&mut session, -1, 0),
                 KeyCode::Right => move_workspace_cursor(&mut session, 1, 0),
                 KeyCode::Up => move_workspace_cursor(&mut session, 0, -1),

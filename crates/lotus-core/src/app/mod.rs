@@ -163,7 +163,7 @@ impl App {
         let mut context_menu = ContextMenu::default_context_menu();
         context_menu.set_viewport(bitmap.width as f32, bitmap.height as f32);
 
-        Self {
+        let mut app = Self {
             workbook,
             current_sheet: 0,
             session,
@@ -183,7 +183,9 @@ impl App {
             collapsed_rows: BTreeMap::new(),
             resize_chain: None,
             dragging: false,
-        }
+        };
+        app.sync_ai_cursor();
+        app
     }
 
     pub fn sample_workbook() -> Workbook {
@@ -501,7 +503,11 @@ impl App {
                 let dc = if mods.shift { -1 } else { 1 };
                 self.step_cursor(dc, 0, extend);
             }
-            Key::Enter => self.start_editing(),
+            Key::Enter => {
+                if !self.open_linked_document() {
+                    self.start_editing();
+                }
+            }
             Key::Escape => {
                 self.session.clear_selection();
                 self.dragging = false;
@@ -1174,11 +1180,49 @@ impl App {
                     self.collapsed_rows.clear();
                     self.session.clear_selection();
                     self.session.is_dirty = false;
+                    self.sync_ai_cursor();
                     format!("Reloaded {}", path)
                 }
                 Err(e) => format!("Reload failed: {}", e),
             },
         };
+    }
+
+    /// Opens a linked document preview in the status line if the current cell has `document_refs`.
+    pub fn open_linked_document(&mut self) -> bool {
+        let idx = self.active_index();
+        let sheet_id = self.workbook.sheets[idx].id.clone();
+        match self.workbook.resolve_document_preview(&sheet_id, self.session.cursor) {
+            None => false,
+            Some(Ok((label, body))) => {
+                let snippet = body
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                self.session.status_message = if snippet.is_empty() {
+                    format!("Doc: {}", label)
+                } else {
+                    format!("Doc {}: {}", label, snippet)
+                };
+                true
+            }
+            Some(Err(target)) => {
+                self.session.status_message = format!("Broken document link: {}", target);
+                true
+            }
+        }
+    }
+
+    /// Synchronizes the active sheet and cursor with `workbook.ai_cursor` if present.
+    pub fn sync_ai_cursor(&mut self) {
+        let Some(target) = self.workbook.ai_cursor.clone() else {
+            return;
+        };
+        if let Some(idx) = self.workbook.sheets.iter().position(|s| s.id == target.sheet) {
+            self.current_sheet = idx;
+            self.move_cursor_to(target.coord, false);
+        }
     }
 
     fn basic_run(&mut self) {

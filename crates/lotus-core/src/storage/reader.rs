@@ -3,12 +3,12 @@
 #[cfg(not(feature = "std"))]
 use alloc::{string::String, string::ToString, vec::Vec};
 
-use crate::zlayer::{ZLayer, Manifest};
+use crate::zlayer::LayerAddress;
 use crate::model::{
     cell::{Cell, CellValue},
     coord::Coord,
     sheet::Sheet,
-    workbook::Workbook,
+    workbook::{CursorTarget, Workbook},
 };
 
 #[derive(Debug)]
@@ -24,15 +24,19 @@ pub enum ParseError {
     BlobOverflow { expected: usize, available: usize },
 }
 
-/// Process pending z-layers and update workbook manifest during reload. This is where the AI's Z-layer updates are detected and staged for review.
+/// Process pending z-layers and update workbook manifest and merkle chain during load/reload.
 pub fn process_pending_zlayers(workbook: &mut Workbook) {
-    // In a real implementation this would:
-    // 1. Check if new z-layers have been appended to file
-    // 2. Parse them into proper structures 
-    // 3. Add entries to the manifest for user review
-    // 4. Mark them as pending status in the manifest
-    
-    // For now, just demonstrate the interface structure
+    for (sheet_idx, (_sheet_id, engine)) in workbook.history.iter().enumerate() {
+        for &z in engine.layers.keys() {
+            let address = LayerAddress::new(z, sheet_idx as u32);
+            if workbook.manifest.get_status(&address).is_none() {
+                workbook.manifest.add_layer(address.clone(), z as u64);
+            }
+            if workbook.merkle_chain.verify_node(&address).is_none() {
+                workbook.merkle_chain.add_layer(&address);
+            }
+        }
+    }
 }
 
 pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
@@ -284,7 +288,24 @@ pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
                                         .trim();
                                     CellValue::Error(unescape_xml(s))
                                 }
-                                _ => {
+                                "cursor" => {
+                    if !tag.is_closing {
+                        let sheet_id = tag.get_attr_unescaped("sheet").unwrap_or_default();
+                        let x = tag.get_attr("x").and_then(|s| s.parse::<usize>().ok());
+                        let y = tag.get_attr("y").and_then(|s| s.parse::<usize>().ok());
+                        let z = tag.get_attr("z").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                        if !sheet_id.is_empty() {
+                            if let (Some(x), Some(y)) = (x, y) {
+                                workbook.ai_cursor = Some(CursorTarget {
+                                    sheet: sheet_id,
+                                    coord: Coord::new(x.try_into().unwrap(), y.try_into().unwrap()),
+                                    z,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {
                                     scanner.consume_until_closing_tag("cell")?;
                                     CellValue::Empty
                                 }
@@ -318,6 +339,23 @@ pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
                         }
                     }
                 }
+                "cursor" => {
+                    if !tag.is_closing {
+                        let sheet_id = tag.get_attr_unescaped("sheet").unwrap_or_default();
+                        let x = tag.get_attr("x").and_then(|s| s.parse::<usize>().ok());
+                        let y = tag.get_attr("y").and_then(|s| s.parse::<usize>().ok());
+                        let z = tag.get_attr("z").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                        if !sheet_id.is_empty() {
+                            if let (Some(x), Some(y)) = (x, y) {
+                                workbook.ai_cursor = Some(CursorTarget {
+                                    sheet: sheet_id,
+                                    coord: Coord::new(x, y),
+                                    z,
+                                });
+                            }
+                        }
+                    }
+                }
                 _ => {
                     // Ignore unknown tags safely
                     if !tag.is_self_closing && !tag.is_closing {
@@ -336,6 +374,18 @@ pub fn deserialize_workbook(input: &[u8]) -> Result<Workbook, ParseError> {
     if let Some(sheet) = current_sheet.take() {
         workbook.sheets.push(sheet);
     }
+
+    if workbook.ai_cursor.is_none() {
+        if let Ok(text) = core::str::from_utf8(input) {
+            if let Some(last_line) = text.lines().rev().find(|l| !l.trim().is_empty()) {
+                if let Some(target) = CursorTarget::parse_tag(last_line) {
+                    workbook.ai_cursor = Some(target);
+                }
+            }
+        }
+    }
+
+    process_pending_zlayers(&mut workbook);
 
     Ok(workbook)
 }

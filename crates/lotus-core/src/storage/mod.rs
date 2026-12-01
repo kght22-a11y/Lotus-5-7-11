@@ -239,4 +239,70 @@ mod tests {
         assert_eq!(basic.basic_reads, vec!["A1", "tax_rate"]);
         assert_eq!(basic.basic_writes, vec!["B2"]);
     }
+
+    #[test]
+    fn deserialize_populates_manifest_and_merkle_chain_idempotently() {
+        let base = Workbook::new("z-wb", "Z Layers").with_sheet(Sheet::new("main", "Main"));
+        let mut bytes = serialize_workbook(&base);
+        bytes.extend_from_slice(
+            b"\n<history><layer sheet=\"main\" z=\"1\"><cell ref=\"A1\" type=\"number\">10</cell></layer><layer sheet=\"main\" z=\"2\"><cell ref=\"A1\" type=\"number\">20</cell></layer></history>\n",
+        );
+
+        let mut restored = deserialize_workbook(&bytes).expect("History layers should parse");
+        assert_eq!(restored.manifest.layers.len(), 2);
+        assert_eq!(restored.merkle_chain.nodes.len(), 2);
+        assert_eq!(
+            restored.manifest.get_status(&crate::zlayer::LayerAddress::new(1, 0)),
+            Some(crate::zlayer::LayerStatus::Pending)
+        );
+        assert_eq!(
+            restored.manifest.get_status(&crate::zlayer::LayerAddress::new(2, 0)),
+            Some(crate::zlayer::LayerStatus::Pending)
+        );
+
+        // Calling process_pending_zlayers again must not duplicate entries
+        reader::process_pending_zlayers(&mut restored);
+        assert_eq!(restored.manifest.layers.len(), 2);
+        assert_eq!(restored.merkle_chain.nodes.len(), 2);
+    }
+
+    #[test]
+    fn ai_cursor_parses_from_xml_tag_and_final_line_tag() {
+        use crate::model::CursorTarget;
+
+        assert_eq!(
+            CursorTarget::parse_tag("main:3,7,2"),
+            Some(CursorTarget {
+                sheet: "main".into(),
+                coord: Coord::new(3, 7),
+                z: 2,
+            })
+        );
+        assert_eq!(CursorTarget::parse_tag("<cursor sheet=\"main\" />"), None);
+
+        let base = Workbook::new("cur-wb", "Cursor").with_sheet(Sheet::new("main", "Main"));
+        let mut xml_bytes = serialize_workbook(&base);
+        xml_bytes.extend_from_slice(b"\n<cursor sheet=\"main\" x=\"4\" y=\"9\" z=\"5\" />\n");
+        let wb_xml = deserialize_workbook(&xml_bytes).unwrap();
+        assert_eq!(
+            wb_xml.ai_cursor,
+            Some(CursorTarget {
+                sheet: "main".into(),
+                coord: Coord::new(4, 9),
+                z: 5,
+            })
+        );
+
+        let mut line_bytes = serialize_workbook(&base);
+        line_bytes.extend_from_slice(b"\nmain:2,6,3\n");
+        let wb_line = deserialize_workbook(&line_bytes).unwrap();
+        assert_eq!(
+            wb_line.ai_cursor,
+            Some(CursorTarget {
+                sheet: "main".into(),
+                coord: Coord::new(2, 6),
+                z: 3,
+            })
+        );
+    }
 }

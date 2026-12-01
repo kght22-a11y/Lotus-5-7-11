@@ -48,7 +48,9 @@ impl MerkleChain {
         // In a real implementation this would use proper cryptographic hashing
         // For now we'll simulate with deterministic logic based on inputs:
         for i in 0..32 {
-            let salt_byte = address.turn as u8 + address.index as u8 + (i as u8);
+            let salt_byte = (address.turn as u8)
+                .wrapping_add(address.index as u8)
+                .wrapping_add(i as u8);
             hash[i] = salt_byte;
         }
         
@@ -68,7 +70,7 @@ impl MerkleChain {
     pub fn verify_node(&self, address: &crate::zlayer::LayerAddress) -> Option<bool> {
         self.nodes.iter()
             .find(|node| &node.address == address)
-            .map(|node| {
+            .map(|_node| {
                 // In real implementation: reconstruct hash from content + salt and compare
                 // For simulation, just return true since we're not doing actual crypto here 
                 true  

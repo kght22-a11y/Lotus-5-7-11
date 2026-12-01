@@ -21,6 +21,38 @@ use crate::{
     history::HistoryEngine,
 };
 
+/// Target sheet, grid coordinate, and Z-layer parsed from an AI `<cursor />` or `sheet:X,Y,Z` tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorTarget {
+    pub sheet: String,
+    pub coord: Coord,
+    pub z: u32,
+}
+
+impl CursorTarget {
+    /// Parse a `sheet:X,Y,Z` tag (e.g. `main:2,4,5`).
+    pub fn parse_tag(line: &str) -> Option<Self> {
+        let trimmed = line.trim();
+        let (sheet, rest) = trimmed.split_once(':')?;
+        let sheet = sheet.trim();
+        if sheet.is_empty() || sheet.starts_with('<') {
+            return None;
+        }
+        let mut parts = rest.split(',').map(str::trim);
+        let x: u32 = parts.next()?.parse().ok()?;
+        let y: u32 = parts.next()?.parse().ok()?;
+        let z: u32 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            sheet: sheet.to_string(),
+            coord: Coord::new(x, y),
+            z,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Workbook {
     pub id: String,
@@ -34,6 +66,8 @@ pub struct Workbook {
     pub manifest: Manifest,
     /// Merkle chain for z-layer integrity tracking
     pub merkle_chain: MerkleChain,
+    /// Optional AI cursor focus target parsed from `<cursor />` or final-line `sheet:X,Y,Z`.
+    pub ai_cursor: Option<CursorTarget>,
 }
 
 impl Workbook {
@@ -47,6 +81,7 @@ impl Workbook {
             history: BTreeMap::new(),
             manifest: Manifest::new(),
             merkle_chain: MerkleChain::new(),
+            ai_cursor: None,
         }
     }
 
@@ -62,6 +97,29 @@ impl Workbook {
     /// Documents explicitly linked from a cell, resolving each target's document ID.
     pub fn documents_linked_from_cell(&self, sheet_id: &str, coord: Coord) -> Vec<&Document> {
         self.documents_linked_from_cell_at_z(sheet_id, coord, 0)
+    }
+
+    /// Resolves the first `document_refs` entry on `(sheet_id, coord)` into `(title, rendered_body)`.
+    /// Returns `None` if the cell has no document links, or `Some(Err(target))` if the link is broken.
+    pub fn resolve_document_preview(&self, sheet_id: &str, coord: Coord) -> Option<Result<(String, String), String>> {
+        let sheet = self.get_sheet(sheet_id)?;
+        let cell = sheet.get_cell(coord)?;
+        let target = cell.document_refs.first()?;
+        let (doc_id, fragment) = match target.split_once('#') {
+            Some((id, frag)) => (id.trim(), Some(frag.trim())),
+            None => (target.trim(), None),
+        };
+        let Some(doc) = self.get_document(doc_id) else {
+            return Some(Err(target.clone()));
+        };
+        let rendered = match fragment {
+            Some(frag) => match doc.render_section(frag, sheet, Some(self)) {
+                Some(section) => section,
+                None => return Some(Err(target.clone())),
+            },
+            None => doc.render_live(sheet, Some(self)),
+        };
+        Some(Ok((format!("{} ({})", doc.title, target), rendered)))
     }
 
     pub fn documents_linked_from_cell_at_z(&self, sheet_id: &str, coord: Coord, z: u32) -> Vec<&Document> {

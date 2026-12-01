@@ -1099,3 +1099,47 @@ fn quit_still_works_from_the_longer_menu() {
     type_str(&mut app, &mut host, "/Q");
     assert!(host.quit_requested);
 }
+
+#[test]
+fn enter_opens_linked_document_preview_while_f2_still_edits() {
+    let mut wb = Workbook::new("doc-nav", "Doc Nav");
+    let mut sheet = Sheet::new("main", "Main");
+    sheet.set_cell(
+        Cell::number(c(0, 0), 42.0).with_document_refs(vec!["briefing#inputs".into()]),
+    );
+    wb.sheets.push(sheet);
+    wb.documents.push(crate::doc::Document::new(
+        "briefing",
+        "Briefing",
+        "# Inputs\nRevenue base is {{A1}}.",
+    ));
+
+    let mut host = MemoryHost::new();
+    let bytes = crate::storage::serialize_workbook(&wb);
+    host.write_file("nav.lotus", &bytes);
+    let mut app = App::new(&mut host, 800, 600, Some("nav.lotus".into()));
+
+    press(&mut app, &mut host, Key::Enter);
+    assert!(app.session.edit_buffer.is_none(), "Enter on linked cell opens doc preview instead of editing");
+    assert!(app.session.status_message.contains("Briefing (briefing#inputs)"));
+    assert!(app.session.status_message.contains("Revenue base is 42."));
+
+    press(&mut app, &mut host, Key::F(2));
+    assert_eq!(app.session.edit_buffer.as_deref(), Some("42"));
+}
+
+#[test]
+fn reload_syncs_cursor_from_ai_cursor_tag() {
+    let mut wb = Workbook::new("cur", "Cursor");
+    wb.sheets.push(Sheet::new("main", "Main"));
+    wb.sheets.push(Sheet::new("notes", "Notes"));
+
+    let mut host = MemoryHost::new();
+    let mut bytes = crate::storage::serialize_workbook(&wb);
+    bytes.extend_from_slice(b"\nnotes:3,5,1\n");
+    host.write_file("cur.lotus", &bytes);
+
+    let app = App::new(&mut host, 800, 600, Some("cur.lotus".into()));
+    assert_eq!(app.current_sheet, 1);
+    assert_eq!(app.session.cursor, c(3, 5));
+}

@@ -31,8 +31,8 @@ pub use doc::{
 pub use history::HistoryEngine;
 pub use memory::{BumpArena, MemoryError, MemoryRegion};
 pub use model::{
-    Cell, CellValue, ColorRgba, Coord, Point2D, Rect2D, Sheet, StrokeStyle, TableOfContents,
-    TocEntry, VectorBuffer, VectorOp, Workbook,
+    Cell, CellValue, ColorRgba, Coord, CursorTarget, Point2D, Rect2D, Sheet, StrokeStyle,
+    TableOfContents, TocEntry, VectorBuffer, VectorOp, Workbook,
 };
 pub use storage::{deserialize_workbook, serialize_workbook, ParseError};
 pub use substrate::{Partition, SharedMailbox, SubstrateDescriptor};

@@ -241,6 +241,7 @@ fn run_interactive_workspace(path: &str) -> io::Result<()> {
                 &toc,
                 viewport_cols,
                 viewport_rows,
+                session.zoom_scale,
             );
             let colored = lotus_colorize_frame(&rendered, session.cursor, viewport_cols, viewport_rows);
             write!(stdout, "{}", terminal_line_endings(&colored))?;
@@ -433,6 +434,15 @@ fn run_interactive_workspace(path: &str) -> io::Result<()> {
 
             match key.code {
                 KeyCode::Char('/') => session.menu.open(),
+                KeyCode::Char('-') if key.modifiers.contains(KeyModifiers::CONTROL) && key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    session.zoom_scale = (session.zoom_scale * 0.9).max(0.1);
+                }
+                KeyCode::Char('=') if key.modifiers.contains(KeyModifiers::CONTROL) && key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    session.zoom_scale = (session.zoom_scale * 1.1).min(10.0);
+                }
+                KeyCode::Char('+') if key.modifiers.contains(KeyModifiers::CONTROL) && key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    session.zoom_scale = (session.zoom_scale * 1.1).min(10.0);
+                }
                 KeyCode::Char('q') if session.is_dirty => {
                     session.status_message = "Unsaved Z layers. Press q again to quit; any other key stays.".into();
                     quit_pending = true;
@@ -901,6 +911,7 @@ fn handle_menu_action(
         | MenuAction::SortDescending => {
             session.status_message = "Editing commands are in the GUI (lotus-gui); this terminal view is read-only.".into();
         }
+        _ => {}
     }
     Ok(false)
 }

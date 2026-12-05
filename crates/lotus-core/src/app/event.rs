@@ -63,4 +63,6 @@ pub enum Event {
     /// Scroll wheel or touchpad, in whole rows and columns: positive scrolls
     /// down and to the right.
     Scroll { cols: i32, rows: i32 },
+    /// Zoom in or out.
+    Zoom { factor: f32 },
 }

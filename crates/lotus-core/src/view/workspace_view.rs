@@ -126,12 +126,15 @@ impl VectorWorkspaceView {
         Rect2D::new(x, y, x + w, y + h)
     }
 
-    /// Convert a mouse screen position (x, y) to a spreadsheet `Coord`, accounting for viewport scroll.
-    pub fn hit_test_cell(&self, sheet: &Sheet, screen_x: f32, screen_y: f32) -> Option<Coord> {
+    /// Convert a mouse screen position (x, y) to a spreadsheet `Coord`, accounting for viewport scroll and zoom.
+    pub fn hit_test_cell(&self, sheet: &Sheet, screen_x: f32, screen_y: f32, zoom_scale: f32) -> Option<Coord> {
+        let sx = screen_x / zoom_scale;
+        let sy = screen_y / zoom_scale;
+
         let grid_min_x = self.header_col_width;
         let grid_min_y = self.control_panel_height + self.header_row_height;
 
-        if screen_x < grid_min_x || screen_y < grid_min_y {
+        if sx < grid_min_x || sy < grid_min_y {
             return None;
         }
 
@@ -140,12 +143,12 @@ impl VectorWorkspaceView {
         let mut target_col = None;
         for c in self.scroll_col..(self.scroll_col + 1000) {
             let w = sheet.col_width(c) as f32;
-            if screen_x >= cur_x && screen_x < cur_x + w {
+            if sx >= cur_x && sx < cur_x + w {
                 target_col = Some(c);
                 break;
             }
             cur_x += w;
-            if cur_x > screen_x + 500.0 {
+            if cur_x > sx + 500.0 {
                 break;
             }
         }
@@ -155,12 +158,12 @@ impl VectorWorkspaceView {
         let mut target_row = None;
         for r in self.scroll_row..(self.scroll_row + 1000) {
             let h = sheet.row_height(r) as f32;
-            if screen_y >= cur_y && screen_y < cur_y + h {
+            if sy >= cur_y && sy < cur_y + h {
                 target_row = Some(r);
                 break;
             }
             cur_y += h;
-            if cur_y > screen_y + 500.0 {
+            if cur_y > sy + 500.0 {
                 break;
             }
         }
@@ -172,31 +175,34 @@ impl VectorWorkspaceView {
     }
 
     /// Find a column or row boundary in its header, allowing a small mouse target.
-    pub fn hit_test_resize_boundary(&self, sheet: &Sheet, screen_x: f32, screen_y: f32) -> Option<ResizeBoundary> {
+    pub fn hit_test_resize_boundary(&self, sheet: &Sheet, screen_x: f32, screen_y: f32, zoom_scale: f32) -> Option<ResizeBoundary> {
+        let sx = screen_x / zoom_scale;
+        let sy = screen_y / zoom_scale;
+
         const TOLERANCE: f32 = 4.0;
         let grid_y0 = self.control_panel_height + self.header_row_height;
 
-        if screen_y >= self.control_panel_height && screen_y <= grid_y0 {
+        if sy >= self.control_panel_height && sy <= grid_y0 {
             let mut boundary_x = self.header_col_width;
             for col in self.scroll_col..self.scroll_col.saturating_add(1000) {
                 boundary_x += sheet.col_width(col);
-                if (screen_x - boundary_x).abs() <= TOLERANCE {
+                if (sx - boundary_x).abs() <= TOLERANCE {
                     return Some(ResizeBoundary::Column(col));
                 }
-                if boundary_x > screen_x + TOLERANCE {
+                if boundary_x > sx + TOLERANCE {
                     break;
                 }
             }
         }
 
-        if screen_x >= 0.0 && screen_x <= self.header_col_width && screen_y >= grid_y0 {
+        if sx >= 0.0 && sx <= self.header_col_width && sy >= grid_y0 {
             let mut boundary_y = grid_y0;
             for row in self.scroll_row..self.scroll_row.saturating_add(1000) {
                 boundary_y += sheet.row_height(row);
-                if (screen_y - boundary_y).abs() <= TOLERANCE {
+                if (sy - boundary_y).abs() <= TOLERANCE {
                     return Some(ResizeBoundary::Row(row));
                 }
-                if boundary_y > screen_y + TOLERANCE {
+                if boundary_y > sy + TOLERANCE {
                     break;
                 }
             }
@@ -214,6 +220,7 @@ impl VectorWorkspaceView {
         bitmap: &mut Bitmap,
         vec_buf: &mut VectorBuffer,
         font: &HersheyFont,
+        zoom_scale: f32,
     ) {
         let bmp_w = bitmap.width as f32;
         let bmp_h = bitmap.height as f32;
@@ -271,7 +278,7 @@ impl VectorWorkspaceView {
         };
 
         vec_buf.set_width(1.0);
-        vec_buf.set_color(ColorRgba::rgb(180, 210, 240));
+        vec_buf.set_color(ColorRgba::rgb(180, 210, 240)); // Cyan / Lotus Accent
         let l1_text = format!("{} | Sheet: {}  {}", mode_str, sheet.name, cell_info);
         font.draw_string(&l1_text, 10.0, 16.0, 0.70, vec_buf);
 
@@ -451,7 +458,7 @@ impl VectorWorkspaceView {
         }
 
         // 8. Rasterize Vector Paths (strokes, headers, cell text) onto the bitmap
-        SubpixelRasterizer::render(bitmap, vec_buf, &Transform2D::identity());
+        SubpixelRasterizer::render(bitmap, vec_buf, &Transform2D::new(0.0, 0.0, zoom_scale));
         vec_buf.clear();
 
         // 9. Context Menu Overlay (if visible, drawn on top of the rendered scene)
@@ -520,10 +527,13 @@ mod tests {
         assert_eq!(rect_b2.width(), 120.0);
         assert_eq!(rect_b2.height(), 40.0);
 
-        // Hit testing
-        assert_eq!(view.hit_test_cell(&sheet, 60.0, 80.0), Some(Coord::new(0, 0)));
-        assert_eq!(view.hit_test_cell(&sheet, 160.0, 110.0), Some(Coord::new(1, 1)));
-        assert_eq!(view.hit_test_cell(&sheet, 10.0, 10.0), None); // In control panel / headers
+        // Hit testing (zoom = 1.0)
+        assert_eq!(view.hit_test_cell(&sheet, 60.0, 80.0, 1.0), Some(Coord::new(0, 0)));
+        assert_eq!(view.hit_test_cell(&sheet, 160.0, 110.0, 1.0), Some(Coord::new(1, 1)));
+        assert_eq!(view.hit_test_cell(&sheet, 10.0, 10.0, 1.0), None); // In control panel / headers
+
+        // Hit testing (zoom = 2.0)
+        assert_eq!(view.hit_test_cell(&sheet, 120.0, 160.0, 2.0), Some(Coord::new(0, 0)));
     }
 
     #[test]
@@ -531,10 +541,10 @@ mod tests {
         let sheet = Sheet::new("s1", "Main");
         let view = VectorWorkspaceView::new();
 
-        assert_eq!(view.hit_test_resize_boundary(&sheet, 148.0, 60.0), Some(ResizeBoundary::Column(0)));
-        assert_eq!(view.hit_test_resize_boundary(&sheet, 20.0, 100.0), Some(ResizeBoundary::Row(0)));
-        assert_eq!(view.hit_test_resize_boundary(&sheet, 150.0, 100.0), None);
-        assert_eq!(view.hit_test_resize_boundary(&sheet, 20.0, 60.0), None);
+        assert_eq!(view.hit_test_resize_boundary(&sheet, 148.0, 60.0, 1.0), Some(ResizeBoundary::Column(0)));
+        assert_eq!(view.hit_test_resize_boundary(&sheet, 20.0, 100.0, 1.0), Some(ResizeBoundary::Row(0)));
+        assert_eq!(view.hit_test_resize_boundary(&sheet, 150.0, 100.0, 1.0), None);
+        assert_eq!(view.hit_test_resize_boundary(&sheet, 20.0, 60.0, 1.0), None);
     }
 
     #[test]
@@ -549,7 +559,7 @@ mod tests {
         let mut bitmap = Bitmap::new(400, 300);
         let mut vec_buf = VectorBuffer::new();
 
-        view.render(&sheet, &session, &context_menu, &mut bitmap, &mut vec_buf, &font);
+        view.render(&sheet, &session, &context_menu, &mut bitmap, &mut vec_buf, &font, 1.0);
 
         let lit_pixels = bitmap.pixels.iter().filter(|&&p| p != 0).count();
         assert!(lit_pixels > 1000, "Workspace render should illuminate pixels");
@@ -656,7 +666,7 @@ mod tests {
         let mut bitmap = Bitmap::new(800, 600);
         let mut vec_buf = VectorBuffer::with_capacity(1024);
         let menu = ContextMenu::default_context_menu();
-        view.render(sheet, session, &menu, &mut bitmap, &mut vec_buf, &font);
+        view.render(sheet, session, &menu, &mut bitmap, &mut vec_buf, &font, 1.0);
         bitmap.pixels.clone()
     }
 

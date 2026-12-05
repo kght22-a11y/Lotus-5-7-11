@@ -121,6 +121,7 @@ pub struct App {
     /// parsed, so a bad or newer-format file is never overwritten by accident.
     pub file_path: Option<String>,
     view: VectorWorkspaceView,
+    zoom_scale: f32,
     font: HersheyFont,
     bitmap: Bitmap,
     vec_buf: VectorBuffer,
@@ -184,6 +185,7 @@ impl App {
             context_menu,
             file_path: path,
             view: VectorWorkspaceView::new(),
+            zoom_scale: 1.0,
             font: HersheyFont::load_simplex(),
             bitmap,
             vec_buf: VectorBuffer::with_capacity(1024),
@@ -235,6 +237,7 @@ impl App {
             &mut self.bitmap,
             &mut self.vec_buf,
             &self.font,
+            self.zoom_scale,
         );
         &self.bitmap
     }
@@ -264,6 +267,10 @@ impl App {
             }
             Event::Key { key, mods } => self.key(host, key, mods),
             Event::Text(ch) => self.text(host, ch),
+            Event::Zoom { factor } => {
+                self.zoom_scale *= factor;
+                self.dirty = true;
+            }
         }
     }
 
@@ -279,7 +286,7 @@ impl App {
 
     fn cell_at(&mut self, x: f32, y: f32) -> Option<Coord> {
         let idx = self.active_index();
-        self.view.hit_test_cell(&self.workbook.sheets[idx], x, y)
+        self.view.hit_test_cell(&self.workbook.sheets[idx], x, y, self.zoom_scale)
     }
 
     fn pointer_move(&mut self, x: f32, y: f32, left_down: bool) {
@@ -378,7 +385,7 @@ impl App {
         }
 
         let idx = self.active_index();
-        if let Some(boundary) = self.view.hit_test_resize_boundary(&self.workbook.sheets[idx], x, y) {
+        if let Some(boundary) = self.view.hit_test_resize_boundary(&self.workbook.sheets[idx], x, y, self.zoom_scale) {
             self.commit_edit();
             let snapshot = self.snapshot();
             let initial_size = match boundary {

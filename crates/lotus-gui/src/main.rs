@@ -25,6 +25,8 @@ const GWLP_USERDATA: i32 = -21;
 const VK_SHIFT: i32 = 0x10;
 const VK_CONTROL: i32 = 0x11;
 const VK_MENU: i32 = 0x12; // Alt
+const VK_OEM_MINUS: usize = 0xAB;
+const VK_OEM_PLUS: usize = 0xBB;
 
 // Keys and messages beyond what win32.rs declares.
 const VK_TAB: usize = 0x09;
@@ -214,7 +216,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: usize, lpara
         }
         WM_KEYDOWN => {
             let mods = current_mods();
-            translate_key(wparam, mods).map(|key| Event::Key { key, mods })
+            if mods.ctrl && mods.shift {
+                match wparam {
+                    VK_OEM_MINUS => Some(Event::Zoom { factor: 0.9 }),
+                    VK_OEM_PLUS => Some(Event::Zoom { factor: 1.1 }),
+                    _ => translate_key(wparam, mods).map(|key| Event::Key { key, mods }),
+                }
+            } else {
+                translate_key(wparam, mods).map(|key| Event::Key { key, mods })
+            }
         }
         WM_CHAR => {
             // Ctrl+letter also produces a WM_CHAR control code; chords are handled via WM_KEYDOWN.

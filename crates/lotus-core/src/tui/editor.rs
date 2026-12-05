@@ -25,6 +25,7 @@ pub struct WorkspaceSession {
     pub menu: MenuState,
     pub status_message: String,
     pub is_dirty: bool,
+    pub zoom_scale: f32,
 }
 
 #[cfg(test)]
@@ -91,6 +92,7 @@ impl WorkspaceSession {
             menu: MenuState::new(),
             status_message: "READY (Press '/' for Lotus Menu, Enter to edit cell)".into(),
             is_dirty: false,
+            zoom_scale: 1.0,
         }
     }
 
@@ -384,7 +386,7 @@ impl WorkspaceSession {
     /// Renders the complete terminal workspace view including status bar,
     /// Lotus menu (or edit bar), and the active cell grid.
     pub fn render_workspace(&self, sheet: &Sheet, toc: &TableOfContents) -> String {
-        self.render_workspace_with_viewport(sheet, toc, 6, 12)
+        self.render_workspace_with_viewport(sheet, toc, 6, 12, self.zoom_scale)
     }
 
     /// Render the workspace using the supplied number of visible grid rows and columns.
@@ -394,6 +396,7 @@ impl WorkspaceSession {
         toc: &TableOfContents,
         viewport_cols: u32,
         viewport_rows: u32,
+        zoom_scale: f32,
     ) -> String {
         let mut screen = String::new();
 
